@@ -180,8 +180,9 @@ class KiteConnectClient(BrokerClient):
 
         self._cache_dir = Path(cache_dir)
         self._cache_dir.mkdir(parents=True, exist_ok=True)
-        self._instruments_by_exchange: Dict[str, List[Dict[str, Any]]] = {}
+        self._instruments_by_exchange: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         self._baseline_oi: Dict[str, int] = {}
+        self._baseline_oi_date: date = date.today()
         self._aggregator = Candle1mAggregator(max_bars=320)
         self._hist_min_interval = hist_min_interval_sec
         self._last_hist_call_ts = 0.0
@@ -240,14 +241,20 @@ class KiteConnectClient(BrokerClient):
             ) from exc
 
     def _load_instruments(self, exchange: str) -> List[Dict[str, Any]]:
-        if exchange in self._instruments_by_exchange:
-            return self._instruments_by_exchange[exchange]
+        today = date.today()
+        if today != self._baseline_oi_date:
+            self._baseline_oi.clear()
+            self._baseline_oi_date = today
 
-        today_str = date.today().isoformat()
+        today_str = today.isoformat()
+        cache_key = (exchange, today_str)
+        if cache_key in self._instruments_by_exchange:
+            return self._instruments_by_exchange[cache_key]
+
         cache_file = self._cache_dir / f"instruments_{exchange}_{today_str}.json"
         if cache_file.exists():
             raw = json.loads(cache_file.read_text(encoding="utf-8"))
-            self._instruments_by_exchange[exchange] = raw
+            self._instruments_by_exchange[cache_key] = raw
             return raw
 
         instruments = self._retry_read(self._kite.instruments, exchange)
@@ -258,7 +265,7 @@ class KiteConnectClient(BrokerClient):
                 item["expiry"] = item["expiry"].isoformat()
             serializable.append(item)
         cache_file.write_text(json.dumps(serializable), encoding="utf-8")
-        self._instruments_by_exchange[exchange] = serializable
+        self._instruments_by_exchange[cache_key] = serializable
         return serializable
 
     @staticmethod

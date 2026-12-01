@@ -1,12 +1,18 @@
 """Tests for Telegram full-URL token refresh, .env updates, and authorization checks."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import List, Tuple
+from typing import Any, List, Tuple
 
 from zerodha_bot.bot import TradingBot
-from zerodha_bot.config import BotConfig, DEFAULT_UNDERLYINGS, RiskConfig, StrategyConfig
-from zerodha_bot.kite_adapter import SimulatedMarketFeed
+from zerodha_bot.config import (
+    BotConfig,
+    DEFAULT_UNDERLYINGS,
+    RiskConfig,
+    StrategyConfig,
+    load_config,
+)
+from zerodha_bot.kite_adapter import KiteConnectClient, SimulatedMarketFeed
 from zerodha_bot.models import OptionQuote, OptionType, SignalDirection, TradeSignal
 from zerodha_bot.notifier import Notifier
 from zerodha_bot.telegram_control import (
@@ -155,3 +161,86 @@ def test_telegram_pause_resume_squareoff_trailing_and_eod_summary(tmp_path: Path
         assert titles.count("EOD SUMMARY 2026-12-01") == 1
     finally:
         bot.close()
+
+
+def test_24_7_morning_login_prompt_and_daily_instrument_cache_rollover(tmp_path: Path) -> None:
+    """Verify 08:45 IST login prompt once/day while auth-blocked and daily NFO cache/OI reset."""
+
+    class _ExpiredSessionBroker(SimulatedMarketFeed):
+        def __init__(self) -> None:
+            super().__init__()
+            self.chain_calls = 0
+
+        def validate_session(self) -> bool:
+            return False
+
+        def get_weekly_option_chain(self, spec: Any, strikes_each_side: int = 8):  # type: ignore[override]
+            self.chain_calls += 1
+            return super().get_weekly_option_chain(spec, strikes_each_side=strikes_each_side)
+
+    class _FakeKite:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def instruments(self, exchange: str) -> List[dict]:
+            self.calls += 1
+            return [{"tradingsymbol": "NIFTY26DEC24500CE", "exchange": exchange}]
+
+    cfg = load_config(
+        overrides={
+            "BOT_MODE": "paper",
+            "USE_SIMULATED_FEED": "false",
+            "KITE_API_KEY": "test_api_key",
+            "KITE_API_SECRET": "test_secret",
+            "KITE_ACCESS_TOKEN": "expired_token",
+            "TELEGRAM_BOT_TOKEN": "123456:fake_token",
+            "TELEGRAM_CHAT_ID": "999999",
+            "STATE_DB_PATH": str(tmp_path / "bot.db"),
+            "LOG_DIR": str(tmp_path / "logs"),
+        }
+    )
+    notifier = _RecordingNotifier()
+    broker = _ExpiredSessionBroker()
+    bot = TradingBot(
+        config=cfg,
+        broker=broker,
+        notifier=notifier,
+    )
+    try:
+        # Weekday at 08:45 IST: validates session, sees expired token, prompts once, blocks scans
+        bot.run_cycle(override_now=datetime(2026, 12, 1, 8, 45))
+        # During market hours on the same day while still unauthenticated: no duplicate prompt or scan
+        bot.run_cycle(override_now=datetime(2026, 12, 1, 9, 25))
+
+        morning_msgs = [msg for title, msg in notifier.messages if title == "MORNING LOGIN 2026-12-01"]
+        assert len(morning_msgs) == 1
+        assert "kite.zerodha.com/connect/login" in morning_msgs[0]
+        assert bot._auth_blocked_today is True
+        assert broker.chain_calls == 0
+    finally:
+        bot.close()
+
+    # Daily instrument cache key + baseline OI rollover on KiteConnectClient
+    fake_kite = _FakeKite()
+    client = KiteConnectClient(
+        api_key="test_api_key",
+        access_token="valid_token",
+        cache_dir=str(tmp_path / "cache"),
+        kite_instance=fake_kite,
+    )
+    today = date.today()
+    today_str = today.isoformat()
+    client._baseline_oi["NIFTY:12345"] = 9999
+    client._baseline_oi_date = today - timedelta(days=1)
+
+    rows = client._load_instruments("NFO")
+    assert len(rows) == 1
+    assert fake_kite.calls == 1
+    assert ("NFO", today_str) in client._instruments_by_exchange
+    assert (tmp_path / "cache" / f"instruments_NFO_{today_str}.json").exists()
+    assert client._baseline_oi == {}
+    assert client._baseline_oi_date == today
+
+    # Second call on the same day hits in-memory cache
+    client._load_instruments("NFO")
+    assert fake_kite.calls == 1

@@ -71,6 +71,9 @@ class TradingBot:
         self._risk.restore_daily_state(daily["trades_opened"], daily["realized_pnl"])
         self._paused: bool = False
         self._eod_summary_sent_date: Optional[date] = None
+        self._morning_login_prompted_date: Optional[date] = None
+        self._token_refreshed_date: Optional[date] = None
+        self._auth_blocked_today: bool = False
 
         self._broker: Optional[BrokerClient] = None
         if tg_handler is not None:
@@ -183,6 +186,8 @@ class TradingBot:
         if self._env_path is not None:
             update_env_key(self._env_path, "KITE_ACCESS_TOKEN", new_access_token)
 
+        self._token_refreshed_date = datetime.now(IST).date()
+        self._auth_blocked_today = False
         self._log.info("Kite access token refreshed via Telegram (margin=INR %.2f)", margin)
         return f"Kite session verified! Available Margin: INR {margin:.2f}"
 
@@ -197,6 +202,7 @@ class TradingBot:
                 )
                 client.validate_session()
                 self._broker = client
+                self._token_refreshed_date = datetime.now(IST).date()
                 return
             except Exception as exc:
                 self._log.warning("Existing Kite session invalid/expired: %s", exc)
@@ -249,6 +255,39 @@ class TradingBot:
         cur_t = now.time()
         return self._cfg.market_open_time <= cur_t <= self._cfg.no_new_entry_after
 
+    def _maybe_send_morning_login_prompt(self, now: datetime) -> None:
+        if (
+            self._cfg.use_simulated_feed
+            or self._tg_handler is None
+            or not self._tg_handler.enabled
+            or now.weekday() >= 5
+            or now.time() < time(8, 45)
+            or now.time() >= self._cfg.square_off_time
+            or self._token_refreshed_date == now.date()
+            or self._morning_login_prompted_date == now.date()
+        ):
+            return
+        # Check if existing Kite session is already valid (e.g. manually updated before 08:45)
+        if self._broker is not None:
+            try:
+                if self._broker.validate_session():
+                    self._token_refreshed_date = now.date()
+                    self._auth_blocked_today = False
+                    return
+                self._auth_blocked_today = True
+            except Exception:
+                self._auth_blocked_today = True
+        try:
+            url = self._get_login_url()
+            self._notifier.send(
+                f"MORNING LOGIN {now.date().isoformat()}",
+                f"Daily Zerodha token refresh needed before 09:20 IST.\n\n1. Tap to log in:\n{url}\n\n"
+                "2. Paste the FULL redirect URL right back in this chat.",
+            )
+            self._morning_login_prompted_date = now.date()
+        except Exception as exc:
+            self._log.warning("Failed to send morning login prompt: %s", exc)
+
     def _maybe_send_eod_summary(self, now: datetime) -> None:
         if (
             now.weekday() >= 5
@@ -276,14 +315,17 @@ class TradingBot:
     def run_cycle(self, override_now: Optional[datetime] = None) -> CycleReport:
         now = self._now_ist(override_now)
         self._risk.reset_if_new_day(now)
+        self._maybe_send_morning_login_prompt(now)
 
         signals_generated = 0
         orders_opened = 0
         orders_closed = 0
 
-        if not self._is_market_open_for_session(now) and not self._open_positions:
+        if self._auth_blocked_today or (
+            not self._is_market_open_for_session(now) and not self._open_positions
+        ):
             self._maybe_send_eod_summary(now)
-            self._log.debug("Outside market hours (%s); skipping scan.", now.strftime("%H:%M:%S"))
+            self._log.debug("Skipping scan (%s; auth_blocked=%s).", now.strftime("%H:%M:%S"), self._auth_blocked_today)
             return CycleReport(
                 timestamp=now,
                 underlyings_scanned=0,
@@ -471,7 +513,12 @@ class TradingBot:
 
             except Exception as exc:
                 self._log.exception("Cycle error for %s: %s", symbol, exc)
-                self._notifier.send(f"ERROR {symbol}", str(exc))
+                if exc.__class__.__name__ == "TokenException" or "invalid or has expired" in str(exc).lower():
+                    self._auth_blocked_today = True
+                    self._morning_login_prompted_date = None
+                    self._maybe_send_morning_login_prompt(now)
+                else:
+                    self._notifier.send(f"ERROR {symbol}", str(exc))
 
         self._maybe_send_eod_summary(now)
         return CycleReport(
@@ -493,13 +540,14 @@ class TradingBot:
                 if self._tg_handler is not None and self._tg_handler.enabled:
                     self._tg_handler.process_updates(timeout_seconds=0)
                 report = self.run_cycle()
-                reports.append(report)
                 cycles += 1
-                if max_cycles is not None and cycles >= max_cycles:
-                    break
-                if report.kill_switch_active and not self.open_positions:
-                    self._log.warning("Kill-switch active and no open positions; stopping bot.")
-                    break
+                if max_cycles is not None:
+                    reports.append(report)
+                    if cycles >= max_cycles:
+                        break
+                    if report.kill_switch_active and not self.open_positions:
+                        self._log.warning("Kill-switch active and no open positions; stopping bot.")
+                        break
                 time_mod.sleep(self._cfg.poll_interval_seconds)
         except KeyboardInterrupt:
             self._log.info("Shutting down bot on keyboard interrupt.")

@@ -3,7 +3,7 @@
 from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional
 
-from zerodha_bot.config import BotConfig, DEFAULT_UNDERLYINGS, RiskConfig
+from zerodha_bot.config import BotConfig, DEFAULT_UNDERLYINGS, RiskConfig, load_config
 from zerodha_bot.execution import ExecutionEngine, estimate_zerodha_option_charges
 from zerodha_bot.kite_adapter import BrokerClient, SimulatedMarketFeed
 from zerodha_bot.models import (
@@ -171,7 +171,7 @@ def test_risk_sizing_freeze_slices_cooldown_and_kill_switch() -> None:
 
     dec = risk.evaluate_entry(sig, spec, [], available_margin=100_000.0, now=now)
     assert dec.allowed is True
-    assert dec.quantity == 225  # 3 lots * 75
+    assert dec.quantity == 195  # 3 lots * 65
 
     # Insufficient margin rejects fixed-lot entry cleanly
     dec_low = risk.evaluate_entry(sig, spec, [], available_margin=5_000.0, now=now)
@@ -267,3 +267,21 @@ def test_partial_close_position_updates_qty_and_pnl_and_broker_sl() -> None:
     engine.close_position(pos, 168.0, "TRAILING_SL")
     assert pos.is_open is False
     assert pos.realized_pnl > net_part
+
+
+def test_default_config_lot_size_trade_cap_and_market_entry() -> None:
+    cfg = load_config()
+    assert cfg.underlying_specs["NIFTY"].lot_size == 65
+    assert cfg.risk.max_trades_per_day == 60
+    assert cfg.use_marketable_limit is False
+
+    live_cfg = BotConfig(mode=BotMode.LIVE, use_simulated_feed=False, enable_broker_sl_order=False)
+    broker = _MockLiveBroker()
+    engine = ExecutionEngine(live_cfg, broker)
+    sig = _sample_signal("NIFTY", entry_price=120.0)
+
+    pos, orders = engine.open_position(sig, quantity=65)
+    assert len(orders) == 1
+    assert broker.orders[0].order_type == OrderType.MARKET
+    assert broker.orders[0].price == 0.0
+    assert pos.quantity == 65

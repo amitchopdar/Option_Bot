@@ -33,7 +33,7 @@ DEFAULT_UNDERLYINGS: Dict[str, UnderlyingSpec] = {
         fo_exchange="NFO",
         fo_name="NIFTY",
         strike_step=50.0,
-        lot_size=75,
+        lot_size=65,
         freeze_qty=1800,
         weekly_expiry_weekday=3,
     ),
@@ -85,7 +85,7 @@ class RiskConfig:
     lots_per_trade: int = 1
     max_daily_loss_inr: float = 5_000.0
     max_open_positions: int = 1
-    max_trades_per_day: int = 6
+    max_trades_per_day: int = 60
     cooldown_after_sl_seconds: int = 300
 
 
@@ -135,7 +135,7 @@ class BotConfig:
     square_off_time: time = time(15, 39)
     eod_report_time: time = time(15, 41)
     respect_market_hours: bool = True
-    use_marketable_limit: bool = True
+    use_marketable_limit: bool = False
     limit_slippage_buffer_pct: float = 0.5
     entry_fill_timeout_seconds: float = 4.0
     entry_fill_poll_interval_seconds: float = 0.5
@@ -244,7 +244,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         lots_per_trade=max(1, get_int("LOTS_PER_TRADE", 1)),
         max_daily_loss_inr=get_float("MAX_DAILY_LOSS_INR", 5_000.0),
         max_open_positions=max(1, get_int("MAX_OPEN_POSITIONS", 1)),
-        max_trades_per_day=get_int("MAX_TRADES_PER_DAY", 6),
+        max_trades_per_day=get_int("MAX_TRADES_PER_DAY", 60),
         cooldown_after_sl_seconds=get_int("COOLDOWN_AFTER_SL_SECONDS", 300),
     )
 
@@ -294,7 +294,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         square_off_time=_parse_time(get_str("SQUARE_OFF_TIME", "15:39"), time(15, 39)),
         eod_report_time=_parse_time(get_str("EOD_REPORT_TIME", "15:41"), time(15, 41)),
         respect_market_hours=_parse_bool(merged.get("RESPECT_MARKET_HOURS"), True),
-        use_marketable_limit=_parse_bool(merged.get("USE_MARKETABLE_LIMIT"), True),
+        use_marketable_limit=_parse_bool(merged.get("USE_MARKETABLE_LIMIT"), False),
         limit_slippage_buffer_pct=get_float("LIMIT_SLIPPAGE_BUFFER_PCT", 0.5),
         entry_fill_timeout_seconds=get_float("ENTRY_FILL_TIMEOUT_SECONDS", 4.0),
         entry_fill_poll_interval_seconds=get_float("ENTRY_FILL_POLL_INTERVAL_SECONDS", 0.5),

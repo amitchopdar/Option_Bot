@@ -1,8 +1,13 @@
 """Tests for Telegram full-URL token refresh, .env updates, and authorization checks."""
 
+import json
+import urllib.error
+import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, List, Tuple
+
+import pytest
 
 from zerodha_bot.bot import TradingBot
 from zerodha_bot.config import (
@@ -14,7 +19,7 @@ from zerodha_bot.config import (
 )
 from zerodha_bot.kite_adapter import KiteConnectClient, SimulatedMarketFeed
 from zerodha_bot.models import OptionQuote, OptionType, SignalDirection, TradeSignal
-from zerodha_bot.notifier import Notifier
+from zerodha_bot.notifier import Notifier, TelegramNotifier, parse_chat_ids
 from zerodha_bot.telegram_control import (
     TelegramCommandHandler,
     extract_request_token,
@@ -244,3 +249,54 @@ def test_24_7_morning_login_prompt_and_daily_instrument_cache_rollover(tmp_path:
     # Second call on the same day hits in-memory cache
     client._load_instruments("NFO")
     assert fake_kite.calls == 1
+
+
+def test_multi_chat_id_broadcast_and_command_authorization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify comma-separated TELEGRAM_CHAT_ID broadcasts alerts and authorizes all listed chats."""
+    assert parse_chat_ids(" 111111 , -100222 , 111111 , ") == ["111111", "-100222"]
+    assert parse_chat_ids(" , ") == []
+
+    sent_chat_ids: List[str] = []
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 5.0) -> _FakeResp:
+        payload = json.loads(req.data.decode("utf-8"))  # type: ignore[union-attr]
+        cid = str(payload["chat_id"])
+        sent_chat_ids.append(cid)
+        if cid == "bad_chat":
+            raise urllib.error.URLError("chat blocked")
+        return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    tn = TelegramNotifier("bot_tok", "111111, bad_chat, -100222")
+    assert tn.enabled is True
+    assert tn.send("ALERT", "Test broadcast") is True
+    assert sent_chat_ids == ["111111", "bad_chat", "-100222"]
+
+    rec = _RecordingNotifier()
+    handler = TelegramCommandHandler(
+        bot_token="bot_tok",
+        chat_id="111111, -100222",
+        notifier=rec,
+        login_url_fn=lambda: "https://kite.example/login",
+        token_refresh_fn=lambda tok: f"refreshed:{tok}",
+        status_fn=lambda: "OK",
+    )
+    assert handler.enabled is True
+    handler.process_updates(
+        updates=[
+            {"update_id": 1, "message": {"chat": {"id": 999999}, "text": "/status"}},
+            {"update_id": 2, "message": {"chat": {"id": 111111}, "text": "/status"}},
+            {"update_id": 3, "message": {"chat": {"id": -100222}, "text": "/login"}},
+        ]
+    )
+    assert [title for title, _ in rec.messages] == ["OPTION-BOT STATUS", "ZERODHA LOGIN"]

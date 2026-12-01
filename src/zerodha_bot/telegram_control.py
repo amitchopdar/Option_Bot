@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .notifier import Notifier
+from .notifier import Notifier, parse_chat_ids
 
 
 def extract_request_token(text: str) -> Optional[str]:
@@ -103,7 +103,9 @@ class TelegramCommandHandler:
         logger: Optional[logging.Logger] = None,
     ) -> None:
         self._bot_token = bot_token.strip()
-        self._chat_id = chat_id.strip()
+        chat_list = parse_chat_ids(chat_id)
+        self._allowed_chat_ids = set(chat_list)
+        self._chat_id = chat_list[0] if chat_list else ""
         self._notifier = notifier
         self._login_url_fn = login_url_fn
         self._token_refresh_fn = token_refresh_fn
@@ -116,7 +118,7 @@ class TelegramCommandHandler:
 
     @property
     def enabled(self) -> bool:
-        return bool(self._bot_token and self._chat_id)
+        return bool(self._bot_token and self._allowed_chat_ids)
 
     def _fetch_updates(self, timeout_seconds: int = 0) -> List[Dict[str, Any]]:
         if not self.enabled:
@@ -152,7 +154,7 @@ class TelegramCommandHandler:
             if not msg:
                 continue
             sender_chat_id = str((msg.get("chat") or {}).get("id") or "")
-            if sender_chat_id != self._chat_id:
+            if sender_chat_id not in self._allowed_chat_ids:
                 self._log.warning("Ignored unauthorized Telegram message from chat_id=%s", sender_chat_id)
                 continue
 

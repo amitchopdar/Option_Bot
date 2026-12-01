@@ -1,0 +1,12 @@
+.env
+venv/
+data/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+*.key
+*.pem
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

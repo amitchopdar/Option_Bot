@@ -1,0 +1,269 @@
+"""Tests for risk manager, freeze slicing, live broker SL lifecycle, and reconciliation."""
+
+from datetime import date, datetime, timedelta
+from typing import Dict, List, Optional
+
+from zerodha_bot.config import BotConfig, DEFAULT_UNDERLYINGS, RiskConfig
+from zerodha_bot.execution import ExecutionEngine, estimate_zerodha_option_charges
+from zerodha_bot.kite_adapter import BrokerClient, SimulatedMarketFeed
+from zerodha_bot.models import (
+    Bar1m,
+    BotMode,
+    FuturesContract,
+    OptionChainSnapshot,
+    OptionQuote,
+    OptionType,
+    OrderRequest,
+    OrderResult,
+    OrderStatus,
+    OrderType,
+    Side,
+    SignalDirection,
+    TradeSignal,
+)
+from zerodha_bot.risk import RiskManager, split_freeze_slices
+
+
+class _MockLiveBroker(BrokerClient):
+    """In-memory mock broker verifying marketable LIMIT, resting SL-M, modify, cancel, and reconcile."""
+
+    def __init__(self) -> None:
+        self.orders: List[OrderRequest] = []
+        self.modified: List[tuple[str, float]] = []
+        self.cancelled: List[str] = []
+        self.net_positions: Dict[str, int] = {}
+        self.sl_status_override: Optional[OrderStatus] = None
+        self._seq = 0
+
+    def validate_session(self) -> bool:
+        return True
+
+    def get_nearest_futures(self, spec) -> FuturesContract:
+        raise NotImplementedError
+
+    def get_weekly_option_chain(self, spec, strikes_each_side: int = 8) -> OptionChainSnapshot:
+        raise NotImplementedError
+
+    def get_1m_bars(self, instrument_token: int, exchange: str, tradingsymbol: str, lookback_bars: int = 240) -> List[Bar1m]:
+        return []
+
+    def get_quote_ltp(self, exchange: str, tradingsymbol: str) -> float:
+        return 140.0
+
+    def place_order(self, request: OrderRequest) -> OrderResult:
+        self._seq += 1
+        oid = f"LIVE-{self._seq}"
+        self.orders.append(request)
+        if request.order_type in (OrderType.SL, OrderType.SLM):
+            return OrderResult(
+                order_id=oid,
+                status=OrderStatus.OPEN,
+                tradingsymbol=request.tradingsymbol,
+                side=request.side,
+                order_type=request.order_type,
+                quantity=request.quantity,
+                average_price=request.trigger_price,
+                timestamp=datetime.now(),
+                tag=request.tag,
+            )
+        delta = request.quantity if request.side == Side.BUY else -request.quantity
+        self.net_positions[request.tradingsymbol] = self.net_positions.get(request.tradingsymbol, 0) + delta
+        return OrderResult(
+            order_id=oid,
+            status=OrderStatus.COMPLETE,
+            tradingsymbol=request.tradingsymbol,
+            side=request.side,
+            order_type=request.order_type,
+            quantity=request.quantity,
+            average_price=120.0 if request.side == Side.BUY else 168.0,
+            timestamp=datetime.now(),
+            tag=request.tag,
+        )
+
+    def modify_order(self, order_id: str, trigger_price: float = 0.0, price: float = 0.0, quantity: int = 0) -> bool:
+        self.modified.append((order_id, trigger_price))
+        return True
+
+    def cancel_order(self, order_id: str) -> bool:
+        self.cancelled.append(order_id)
+        return True
+
+    def get_order_status(self, order_id: str) -> Optional[OrderResult]:
+        if self.sl_status_override == OrderStatus.COMPLETE:
+            return OrderResult(
+                order_id=order_id,
+                status=OrderStatus.COMPLETE,
+                tradingsymbol="NIFTY26DEC24350CE",
+                side=Side.SELL,
+                order_type=OrderType.SLM,
+                quantity=75,
+                average_price=96.0,
+                timestamp=datetime.now(),
+            )
+        return OrderResult(
+            order_id=order_id,
+            status=OrderStatus.OPEN,
+            tradingsymbol="NIFTY26DEC24350CE",
+            side=Side.SELL,
+            order_type=OrderType.SLM,
+            quantity=75,
+            average_price=96.0,
+            timestamp=datetime.now(),
+        )
+
+    def find_order_by_tag(self, tag: str) -> Optional[OrderResult]:
+        return None
+
+    def get_net_positions(self) -> Dict[str, int]:
+        return dict(self.net_positions)
+
+    def get_available_margin(self) -> float:
+        return 150_000.0
+
+
+def _sample_signal(underlying: str = "NIFTY", entry_price: float = 120.0) -> TradeSignal:
+    spec = DEFAULT_UNDERLYINGS[underlying]
+    q = OptionQuote(
+        tradingsymbol=f"{underlying}26DEC24350CE",
+        instrument_token=111,
+        exchange=spec.fo_exchange,
+        underlying=underlying,
+        expiry=date(2026, 12, 3),
+        strike=24350.0,
+        option_type=OptionType.CE,
+        lot_size=spec.lot_size,
+        ltp=entry_price,
+        bid=entry_price - 0.5,
+        ask=entry_price + 0.5,
+        oi=500_000,
+        oi_change=50_000,
+        volume=60_000,
+    )
+    return TradeSignal(
+        underlying=underlying,
+        direction=SignalDirection.BULLISH_CE,
+        option_type=OptionType.CE,
+        contract=q,
+        entry_price=entry_price,
+        stop_loss=round(entry_price * 0.8, 2),
+        target=round(entry_price * 1.4, 2),
+        confidence=0.85,
+        reason="Test signal",
+        timestamp=datetime.now(),
+    )
+
+
+def test_risk_sizing_freeze_slices_cooldown_and_kill_switch() -> None:
+    assert split_freeze_slices(3750, lot_size=75, freeze_qty=1800) == [1800, 1800, 150]
+
+    risk = RiskManager(
+        RiskConfig(
+            lots_per_trade=3,
+            max_daily_loss_inr=3_000.0,
+            max_open_positions=1,
+            max_trades_per_day=4,
+            cooldown_after_sl_seconds=300,
+        )
+    )
+    now = datetime(2026, 12, 1, 10, 0)
+    sig = _sample_signal("NIFTY", entry_price=100.0)
+    spec = DEFAULT_UNDERLYINGS["NIFTY"]
+
+    dec = risk.evaluate_entry(sig, spec, [], available_margin=100_000.0, now=now)
+    assert dec.allowed is True
+    assert dec.quantity == 225  # 3 lots * 75
+
+    # Insufficient margin rejects fixed-lot entry cleanly
+    dec_low = risk.evaluate_entry(sig, spec, [], available_margin=5_000.0, now=now)
+    assert dec_low.allowed is False
+    assert "margin" in dec_low.reason.lower()
+
+    risk.record_exit(-1500.0, "STOP_LOSS", now)
+    dec_cool = risk.evaluate_entry(sig, spec, [], available_margin=100_000.0, now=now + timedelta(seconds=60))
+    assert dec_cool.allowed is False
+    assert "cooldown" in dec_cool.reason.lower()
+
+    risk.record_exit(-1800.0, "STOP_LOSS", now + timedelta(minutes=10))
+    dec_ks = risk.evaluate_entry(sig, spec, [], available_margin=100_000.0, now=now + timedelta(minutes=20))
+    assert dec_ks.allowed is False
+    assert "kill-switch" in dec_ks.reason.lower()
+
+
+def test_paper_execution_charges_and_pnl() -> None:
+    cfg = BotConfig()
+    feed = SimulatedMarketFeed()
+    engine = ExecutionEngine(cfg, feed, paper_slippage_bps=0.0)
+    sig = _sample_signal("SENSEX", entry_price=200.0)
+
+    pos, orders = engine.open_position(sig, quantity=20)
+    assert len(orders) == 1
+    assert orders[0].average_price == 200.0
+    assert engine.get_available_margin() == 10_000_000.0
+
+    exit_ord = engine.close_position(pos, exit_price_hint=260.0, exit_reason="TARGET_HIT")
+    assert exit_ord.average_price == 260.0
+    expected_charges = estimate_zerodha_option_charges(200.0, 260.0, 20)
+    assert pos.realized_pnl == round((260.0 - 200.0) * 20 - expected_charges, 2)
+
+
+def test_live_execution_marketable_limit_resting_sl_and_reconcile() -> None:
+    cfg = BotConfig(
+        mode=BotMode.LIVE,
+        use_simulated_feed=False,
+        use_marketable_limit=True,
+        limit_slippage_buffer_pct=0.5,
+        enable_broker_sl_order=True,
+    )
+    broker = _MockLiveBroker()
+    engine = ExecutionEngine(cfg, broker)
+    sig = _sample_signal("NIFTY", entry_price=120.0)
+
+    pos, orders = engine.open_position(sig, quantity=75)
+    assert len(orders) == 2
+    assert broker.orders[0].order_type == OrderType.LIMIT
+    assert broker.orders[0].product.value == "NRML"
+    assert broker.orders[0].price == 120.6  # 120 * 1.005 rounded to 0.05
+    assert broker.orders[1].order_type == OrderType.SL
+    assert broker.orders[1].product.value == "NRML"
+    assert broker.orders[1].trigger_price == 96.0
+    assert broker.orders[1].price == 94.1
+    assert pos.broker_sl_order_id == "LIVE-2"
+
+    # Trailing SL updates broker SL order
+    prev_sl = pos.stop_loss
+    pos.stop_loss = 135.0
+    engine.sync_trailing_sl_with_broker(pos, prev_sl)
+    assert broker.modified == [("LIVE-2", 135.0)]
+
+    # Target exit cancels resting broker SL BEFORE placing exit SELL
+    engine.close_position(pos, exit_price_hint=168.0, exit_reason="TARGET_HIT")
+    assert broker.cancelled == ["LIVE-2"]
+    assert broker.orders[-1].side == Side.SELL
+    assert broker.orders[-1].order_type == OrderType.MARKET
+    assert pos.is_open is False
+
+    # Reconcile manual exit in Kite
+    pos2, _ = engine.open_position(sig, quantity=75)
+    broker.net_positions["NIFTY26DEC24350CE"] = 0
+    closed = engine.reconcile_live_positions([pos2])
+    assert len(closed) == 1
+    assert closed[0].exit_reason == "MANUAL_OR_BROKER_EXIT"
+
+
+def test_partial_close_position_updates_qty_and_pnl_and_broker_sl() -> None:
+    cfg = BotConfig(mode=BotMode.LIVE, use_simulated_feed=False, enable_broker_sl_order=True)
+    broker = _MockLiveBroker()
+    engine = ExecutionEngine(cfg, broker)
+    sig = _sample_signal("NIFTY", entry_price=120.0)
+
+    pos, _ = engine.open_position(sig, quantity=225)  # 3 lots
+    pos.stop_loss = 120.0  # moved to breakeven by strategy
+    ord_part, net_part = engine.partial_close_position(pos, 150, 156.0, "PARTIAL_PROFIT_30")
+    assert ord_part.quantity == 150
+    assert pos.quantity == 75
+    assert pos.partial_realized_pnl == net_part
+    assert broker.modified[-1] == ("LIVE-2", 120.0)
+
+    engine.close_position(pos, 168.0, "TRAILING_SL")
+    assert pos.is_open is False
+    assert pos.realized_pnl > net_part

@@ -468,6 +468,8 @@ class TradingBot:
                     spec, fut_bars, snapshot, option_bars_by_token
                 )
                 if signal is None:
+                    if self._strategy.last_diagnostic:
+                        self._log.info("[%s] No signal | %s", symbol, self._strategy.last_diagnostic)
                     continue
 
                 signals_generated += 1

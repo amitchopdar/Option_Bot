@@ -57,6 +57,7 @@ class OptionBuyingStrategy:
     ) -> None:
         self._cfg = config
         self._analyzer = analyzer or OptionChainAnalyzer()
+        self.last_diagnostic: str = ""
 
     def evaluate(
         self,
@@ -69,6 +70,7 @@ class OptionBuyingStrategy:
             self._cfg.ema_slow, self._cfg.rsi_period + 1, self._cfg.volume_avg_period + 1
         )
         if len(futures_bars_1m) < min_fut_bars:
+            self.last_diagnostic = f"Stage1: FutBars={len(futures_bars_1m)}<{min_fut_bars}"
             return None
 
         fut_closes = [b.close for b in futures_bars_1m]
@@ -77,6 +79,7 @@ class OptionBuyingStrategy:
         cur_rsi = rsi(fut_closes, self._cfg.rsi_period)
         fut_vwap = session_vwap(futures_bars_1m)
         if cur_rsi is None or fut_vwap is None:
+            self.last_diagnostic = "Stage1: MissingRSIorVWAP"
             return None
 
         fut_price = snapshot.futures_price if snapshot.futures_price > 0 else fut_closes[-1]
@@ -100,30 +103,42 @@ class OptionBuyingStrategy:
             confidence = bear_score
             stage1_reasons = bear_reasons
         else:
+            bull_txt = ",".join(bull_reasons) or "none"
+            bear_txt = ",".join(bear_reasons) or "none"
+            self.last_diagnostic = (
+                f"Stage1: Bull={bull_score:.2f}[{bull_txt}] "
+                f"Bear={bear_score:.2f}[{bear_txt}] < {self._cfg.min_confidence:.2f}"
+            )
             return None
 
         candidates = self._analyzer.select_candidate_contracts(
             snapshot, spec, opt_type, self._cfg
         )
         if not candidates:
+            self.last_diagnostic = f"Stage1={direction.value}({confidence:.2f}) | NoLiquid{opt_type.value}"
             return None
 
         best: Optional[Tuple[OptionQuote, list[str], Dict[str, object]]] = None
         best_score = -1.0
+        rejections: list[str] = []
 
         for idx, contract in enumerate(candidates):
             opt_bars = option_bars_by_token.get(contract.instrument_token, [])
             ok, stage2_reasons, meta = self._confirm_option_1m_chart(futures_bars_1m, opt_bars)
             if not ok:
+                rejections.append(f"{contract.tradingsymbol}:{meta.get('reason', 'Blocked')}")
                 continue
             # Prefer closer-to-ATM slightly, and stronger option volume surge
-            vol_ratio = float(meta.get("opt_vol_ratio", 1.5))
+            vol_ratio = float(meta.get("opt_vol_ratio", self._cfg.option_volume_surge_multiplier))
             rank_score = vol_ratio - idx * 0.1
             if rank_score > best_score:
                 best_score = rank_score
                 best = (contract, stage2_reasons, meta)
 
         if best is None:
+            self.last_diagnostic = (
+                f"Stage1={direction.value}({confidence:.2f}) | Stage2: {', '.join(rejections)}"
+            )
             return None
 
         contract, stage2_reasons, meta = best
@@ -132,6 +147,9 @@ class OptionBuyingStrategy:
         trail_trigger = round_to_tick(entry * (1.0 + self._cfg.trailing_trigger_pct / 100.0))
 
         all_reasons = stage1_reasons + stage2_reasons
+        self.last_diagnostic = (
+            f"SIGNAL={contract.tradingsymbol} Stage1={confidence:.2f} | {'; '.join(all_reasons)}"
+        )
         meta.update(
             {
                 "spot": snapshot.spot_price,
@@ -165,29 +183,31 @@ class OptionBuyingStrategy:
         option_bars_1m: Sequence[Bar1m],
     ) -> Tuple[bool, list[str], Dict[str, object]]:
         """Validate split volume filter, > VWAP/EMA9/DEMA20/EMA50, and 1m Golden Crossover."""
-        if len(option_bars_1m) < 200 or len(futures_bars_1m) < self._cfg.volume_avg_period + 1:
-            return False, [], {}
+        if len(option_bars_1m) < 200:
+            return False, [], {"reason": f"Warmup({len(option_bars_1m)}<200)"}
+        if len(futures_bars_1m) < self._cfg.volume_avg_period + 1:
+            return False, [], {"reason": f"FutBars({len(futures_bars_1m)})"}
 
-        # 1. Volume Filter: Option >= 1.5x avg AND Futures >= 1.0x avg
+        # 1. Volume Filter: Option >= surge_mult AND Futures >= surge_mult
         fut_avg_vol = volume_sma(futures_bars_1m, self._cfg.volume_avg_period)
         opt_avg_vol = volume_sma(option_bars_1m, self._cfg.volume_avg_period)
         if not fut_avg_vol or fut_avg_vol <= 0 or not opt_avg_vol or opt_avg_vol <= 0:
-            return False, [], {}
+            return False, [], {"reason": "ZeroVolAvg"}
 
         fut_vol_ratio = round(futures_bars_1m[-1].volume / fut_avg_vol, 2)
         opt_vol_ratio = round(option_bars_1m[-1].volume / opt_avg_vol, 2)
 
         if opt_vol_ratio < self._cfg.option_volume_surge_multiplier:
-            return False, [], {}
+            return False, [], {"reason": f"OptVol({opt_vol_ratio:.2f}x<{self._cfg.option_volume_surge_multiplier:.1f}x)"}
         if fut_vol_ratio < self._cfg.futures_volume_surge_multiplier:
-            return False, [], {}
+            return False, [], {"reason": f"FutVol({fut_vol_ratio:.2f}x<{self._cfg.futures_volume_surge_multiplier:.1f}x)"}
 
         # 2. Option Chart Confirmation: Close > VWAP, > EMA9, > DEMA20, and > EMA50
         opt_closes = [b.close for b in option_bars_1m]
         opt_close = opt_closes[-1]
         opt_vwap = session_vwap(option_bars_1m)
         if opt_vwap is None or opt_close <= opt_vwap:
-            return False, [], {}
+            return False, [], {"reason": f"<=VWAP({opt_close:.1f}<={opt_vwap})"}
 
         opt_ema9 = ema_series(opt_closes, 9)
         opt_ema10 = ema_series(opt_closes, 10)
@@ -196,11 +216,11 @@ class OptionBuyingStrategy:
         opt_ema200 = ema_series(opt_closes, 200)
 
         if opt_close <= opt_ema9[-1]:
-            return False, [], {}
+            return False, [], {"reason": f"<=EMA9({opt_close:.1f}<={opt_ema9[-1]:.1f})"}
         if opt_close <= opt_dema20[-1]:
-            return False, [], {}
+            return False, [], {"reason": f"<=DEMA20({opt_close:.1f}<={opt_dema20[-1]:.1f})"}
         if opt_close <= opt_ema50[-1]:
-            return False, [], {}
+            return False, [], {"reason": f"<=EMA50({opt_close:.1f}<={opt_ema50[-1]:.1f})"}
 
         # 3. 1-Minute Golden Crossover (Any 1 of EMA10xDEMA20, DEMA20xEMA50, EMA50xEMA200)
         crossover = detect_any_golden_cross(
@@ -211,7 +231,7 @@ class OptionBuyingStrategy:
             lookback_bars=self._cfg.crossover_lookback_bars,
         )
         if crossover is None:
-            return False, [], {}
+            return False, [], {"reason": f"NoCross({self._cfg.crossover_lookback_bars}m)"}
 
         reasons = [
             f"OptVol={opt_vol_ratio:.2f}x",
@@ -263,6 +283,7 @@ class OptionBuyingStrategy:
 
         if metrics.resistance_strike <= metrics.spot_price:
             score -= 0.15
+            reasons.append("Wall(-0.15)")
 
         return max(0.0, score), reasons
 
@@ -296,6 +317,7 @@ class OptionBuyingStrategy:
 
         if metrics.support_strike >= metrics.spot_price:
             score -= 0.15
+            reasons.append("Wall(-0.15)")
 
         return max(0.0, score), reasons
 

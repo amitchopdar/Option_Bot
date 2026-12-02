@@ -111,12 +111,12 @@ class StrategyConfig:
     rsi_bear_max: float = 46.0
     pcr_bull_min: float = 1.05
     pcr_bear_max: float = 0.95
-    min_confidence: float = 0.60
+    min_confidence: float = 0.55
     # Stage 2: 1-minute option chart confirmation & split volume ratios
-    option_volume_surge_multiplier: float = 1.5
+    option_volume_surge_multiplier: float = 1.2
     futures_volume_surge_multiplier: float = 1.0
     volume_avg_period: int = 20
-    crossover_lookback_bars: int = 2
+    crossover_lookback_bars: int = 6
 
 
 @dataclass(frozen=True)
@@ -269,14 +269,14 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         rsi_bear_max=get_float("RSI_BEAR_MAX", 46.0),
         pcr_bull_min=get_float("PCR_BULL_MIN", 1.05),
         pcr_bear_max=get_float("PCR_BEAR_MAX", 0.95),
-        min_confidence=get_float("MIN_CONFIDENCE", 0.60),
+        min_confidence=get_float("MIN_CONFIDENCE", 0.55),
         option_volume_surge_multiplier=get_float(
             "OPTION_VOLUME_SURGE_MULTIPLIER",
-            get_float("VOLUME_SURGE_MULTIPLIER", 1.5),
+            get_float("VOLUME_SURGE_MULTIPLIER", 1.2),
         ),
         futures_volume_surge_multiplier=get_float("FUTURES_VOLUME_SURGE_MULTIPLIER", 1.0),
         volume_avg_period=get_int("VOLUME_AVG_PERIOD", 20),
-        crossover_lookback_bars=max(1, get_int("CROSSOVER_LOOKBACK_BARS", 2)),
+        crossover_lookback_bars=max(1, get_int("CROSSOVER_LOOKBACK_BARS", 6)),
     )
 
     return BotConfig(

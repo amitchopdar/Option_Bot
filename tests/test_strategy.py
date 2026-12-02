@@ -259,3 +259,34 @@ def test_trailing_sl_10_pct_post_15_pct_and_ema10_close_exit() -> None:
     )
     bars_below_ema10 = _make_bars_from_closes([110.0] * 12 + [104.0])
     assert strat.check_exit(pos_ema, 104.0, bars_below_ema10) == "OPT_1M_BELOW_EMA10"
+
+
+def test_tuned_defaults_and_strategy_diagnostic_messages() -> None:
+    cfg = StrategyConfig()
+    assert cfg.min_confidence == 0.55
+    assert cfg.option_volume_surge_multiplier == 1.2
+    assert cfg.crossover_lookback_bars == 6
+
+    strat = OptionBuyingStrategy(StrategyConfig(rsi_bull_max=100.0, pcr_bull_min=1.0))
+    spec = DEFAULT_UNDERLYINGS["NIFTY"]
+
+    # Too few futures bars
+    assert strat.evaluate(spec, _make_bars_from_closes([24000.0] * 5), _bull_snapshot(), {}) is None
+    assert "FutBars=" in strat.last_diagnostic
+
+    # Mixed Stage 1 (score below 0.55)
+    flat_fut = _make_bars_from_closes([24350.0] * 30)
+    mixed_snap = _bull_snapshot(spot=24360.0, fut=24340.0, atm=24350.0)
+    assert strat.evaluate(spec, flat_fut, mixed_snap, {}) is None
+    assert strat.last_diagnostic.startswith("Stage1:")
+    assert "< 0.55" in strat.last_diagnostic
+
+    # Strong Stage 1 + Stage 2 OptVol below 1.2x -> logs exact OptVol failure
+    fut_closes = [24200.0 + i * 2.5 for i in range(40)]
+    fut_bars = _make_bars_from_closes(fut_closes, volumes=[10_000] * 39 + [11_000])
+    bull_snap = _bull_snapshot(spot=24290.0, fut=fut_closes[-1], atm=24350.0)
+    opt_closes = [100.0] * 195 + [98.0, 97.0, 96.0, 96.0, 99.0, 106.0, 115.0, 125.0]
+    low_vol_bars = _make_bars_from_closes(opt_closes, volumes=[5_000] * (len(opt_closes) - 1) + [5_200])
+    assert strat.evaluate(spec, fut_bars, bull_snap, {101: low_vol_bars}) is None
+    assert "Stage2:" in strat.last_diagnostic
+    assert "OptVol(" in strat.last_diagnostic

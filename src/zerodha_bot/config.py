@@ -91,7 +91,7 @@ class RiskConfig:
 
 @dataclass(frozen=True)
 class StrategyConfig:
-    candidate_strike_offsets: tuple[int, ...] = (0, 1, 2)  # 0=ATM, 1=+50/-50, 2=+100/-100 on NIFTY
+    candidate_strike_offsets: tuple[int, ...] = (0, -1)  # 0=ATM, -1=1-step ITM (ATM-50 CE / ATM+50 PE on NIFTY)
     strike_offset_steps: int = 0
     chain_strikes_each_side: int = 8
     min_option_oi: int = 50_000
@@ -102,6 +102,15 @@ class StrategyConfig:
     stop_loss_pct: float = 20.0
     trailing_trigger_pct: float = 15.0
     trailing_sl_offset_pct: float = 10.0
+    breakeven_buffer_pct: float = 2.0
+    chandelier_atr_period: int = 14
+    chandelier_lookback: int = 14
+    chandelier_mult_base: float = 2.0
+    chandelier_tighten_pct: float = 30.0
+    chandelier_mult_tight: float = 1.2
+    partial_tp_trigger_pct: float = 25.0
+    hard_tp_pct: float = 0.0
+    exit_ema10_mode: str = "OFF"  # OFF | PRE_TRAILING | ALWAYS
     ema_fast: int = 9
     ema_slow: int = 21
     rsi_period: int = 14
@@ -117,6 +126,33 @@ class StrategyConfig:
     futures_volume_surge_multiplier: float = 1.0
     volume_avg_period: int = 20
     crossover_lookback_bars: int = 6
+    ma_below_lookback_bars: int = 15
+    ma_below_min_bars: int = 12
+    ma_below_min_count: int = 3
+
+
+@dataclass(frozen=True)
+class VolumetricOBConfig:
+    enabled: bool = True
+    mode: str = "SHADOW"  # OFF | SHADOW | FILTER_ONLY | CONFLUENCE
+    buffer_pts: float = 15.0
+    atr_period: int = 14
+    atr_mult: float = 1.4
+    vol_sma_period: int = 20
+    vol_mult: float = 1.5
+    swing_lookback: int = 4
+    max_impulse_candles: int = 3
+    use_full_wick: bool = False
+    lookback_days: int = 5
+    max_age_sessions: int = 4
+    max_zones_per_side: int = 3
+    stale_timeout_sec: int = 420
+    fail_mode: str = "OPEN"  # OPEN | CLOSED
+    rollover_on_expiry: bool = True
+    rollover_time_ist: time = time(14, 0)
+    rollover_by_volume: bool = True
+    confluence_boost: float = 0.12
+    state_dir: str = "data/ob_state"
 
 
 @dataclass(frozen=True)
@@ -142,7 +178,7 @@ class BotConfig:
     enable_broker_sl_order: bool = True
     broker_sl_order_type: str = "SL"  # "SL" (with protection buffer) | "SL-M"
     broker_sl_limit_buffer_pct: float = 2.0
-    enable_websocket: bool = False
+    enable_websocket: bool = True
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     db_path: str = "data/zerodha_bot.sqlite"
@@ -150,6 +186,7 @@ class BotConfig:
     log_level: str = "INFO"
     risk: RiskConfig = field(default_factory=RiskConfig)
     strategy: StrategyConfig = field(default_factory=StrategyConfig)
+    volumetric_ob: VolumetricOBConfig = field(default_factory=VolumetricOBConfig)
 
 
 def _parse_time(value: str, fallback: time) -> time:
@@ -233,8 +270,11 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         if sym not in specs:
             raise ValueError(f"Unsupported underlying '{sym}'. Supported: {sorted(specs.keys())}")
 
-    offsets_raw = get_str("CANDIDATE_STRIKE_OFFSETS", "0,1,2")
-    candidate_offsets = tuple(int(x.strip()) for x in offsets_raw.split(",") if x.strip()) or (0, 1, 2)
+    offsets_raw = get_str("CANDIDATE_STRIKE_OFFSETS", "0,-1")
+    candidate_offsets = tuple(int(x.strip()) for x in offsets_raw.split(",") if x.strip()) or (0, -1)
+
+    exit_ema10_raw = get_str("EXIT_EMA10_MODE", "OFF").strip().upper()
+    exit_ema10_mode = exit_ema10_raw if exit_ema10_raw in {"OFF", "PRE_TRAILING", "ALWAYS"} else "OFF"
 
     sl_order_type = get_str("BROKER_SL_ORDER_TYPE", "SL").strip().upper()
     if sl_order_type not in {"SL", "SL-M"}:
@@ -260,6 +300,15 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         stop_loss_pct=get_float("STOP_LOSS_PCT", 20.0),
         trailing_trigger_pct=get_float("TRAILING_TRIGGER_PCT", 15.0),
         trailing_sl_offset_pct=get_float("TRAILING_SL_OFFSET_PCT", 10.0),
+        breakeven_buffer_pct=get_float("BREAKEVEN_BUFFER_PCT", 2.0),
+        chandelier_atr_period=max(2, get_int("CHANDELIER_ATR_PERIOD", 14)),
+        chandelier_lookback=max(2, get_int("CHANDELIER_LOOKBACK", 14)),
+        chandelier_mult_base=get_float("CHANDELIER_MULT_BASE", 2.0),
+        chandelier_tighten_pct=get_float("CHANDELIER_TIGHTEN_PCT", 30.0),
+        chandelier_mult_tight=get_float("CHANDELIER_MULT_TIGHT", 1.2),
+        partial_tp_trigger_pct=get_float("PARTIAL_TP_TRIGGER_PCT", 25.0),
+        hard_tp_pct=max(0.0, get_float("HARD_TP_PCT", 0.0)),
+        exit_ema10_mode=exit_ema10_mode,
         ema_fast=get_int("EMA_FAST", 9),
         ema_slow=get_int("EMA_SLOW", 21),
         rsi_period=get_int("RSI_PERIOD", 14),
@@ -277,6 +326,37 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         futures_volume_surge_multiplier=get_float("FUTURES_VOLUME_SURGE_MULTIPLIER", 1.0),
         volume_avg_period=get_int("VOLUME_AVG_PERIOD", 20),
         crossover_lookback_bars=max(1, get_int("CROSSOVER_LOOKBACK_BARS", 6)),
+        ma_below_lookback_bars=max(1, get_int("MA_BELOW_LOOKBACK_BARS", 15)),
+        ma_below_min_bars=max(1, get_int("MA_BELOW_MIN_BARS", 12)),
+        ma_below_min_count=max(1, min(4, get_int("MA_BELOW_MIN_COUNT", 3))),
+    )
+
+    ob_mode_raw = get_str("OB_MODE", "SHADOW").strip().upper()
+    ob_mode = ob_mode_raw if ob_mode_raw in {"OFF", "SHADOW", "FILTER_ONLY", "CONFLUENCE"} else "SHADOW"
+    ob_fail_raw = get_str("OB_FAIL_MODE", "OPEN").strip().upper()
+    ob_fail_mode = ob_fail_raw if ob_fail_raw in {"OPEN", "CLOSED"} else "OPEN"
+
+    volumetric_ob = VolumetricOBConfig(
+        enabled=_parse_bool(merged.get("ENABLE_VOLUMETRIC_OB"), True),
+        mode=ob_mode,
+        buffer_pts=get_float("OB_BUFFER_PTS", 15.0),
+        atr_period=max(2, get_int("OB_ATR_PERIOD", 14)),
+        atr_mult=get_float("OB_ATR_MULT", 1.4),
+        vol_sma_period=max(2, get_int("OB_VOL_SMA_PERIOD", 20)),
+        vol_mult=get_float("OB_VOL_MULT", 1.5),
+        swing_lookback=max(1, get_int("OB_SWING_LOOKBACK", 4)),
+        max_impulse_candles=max(1, min(3, get_int("OB_MAX_IMPULSE_CANDLES", 3))),
+        use_full_wick=_parse_bool(merged.get("OB_USE_FULL_WICK"), False),
+        lookback_days=max(1, get_int("OB_LOOKBACK_DAYS", 5)),
+        max_age_sessions=max(1, get_int("OB_MAX_AGE_SESSIONS", 4)),
+        max_zones_per_side=max(1, get_int("OB_MAX_ZONES_PER_SIDE", 3)),
+        stale_timeout_sec=max(60, get_int("OB_STALE_TIMEOUT_SEC", 420)),
+        fail_mode=ob_fail_mode,
+        rollover_on_expiry=_parse_bool(merged.get("OB_ROLLOVER_ON_EXPIRY"), True),
+        rollover_time_ist=_parse_time(get_str("OB_ROLLOVER_TIME_IST", "14:00"), time(14, 0)),
+        rollover_by_volume=_parse_bool(merged.get("OB_ROLLOVER_BY_VOLUME"), True),
+        confluence_boost=get_float("OB_CONFLUENCE_BOOST", 0.12),
+        state_dir=get_str("OB_STATE_DIR", "data/ob_state"),
     )
 
     return BotConfig(
@@ -301,7 +381,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         enable_broker_sl_order=_parse_bool(merged.get("ENABLE_BROKER_SL_ORDER"), True),
         broker_sl_order_type=sl_order_type,
         broker_sl_limit_buffer_pct=get_float("BROKER_SL_LIMIT_BUFFER_PCT", 2.0),
-        enable_websocket=_parse_bool(merged.get("ENABLE_WEBSOCKET"), False),
+        enable_websocket=_parse_bool(merged.get("ENABLE_WEBSOCKET"), True),
         telegram_bot_token=get_str("TELEGRAM_BOT_TOKEN", ""),
         telegram_chat_id=get_str("TELEGRAM_CHAT_ID", ""),
         db_path=get_str("DB_PATH", "data/zerodha_bot.sqlite"),
@@ -309,4 +389,5 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         log_level=get_str("LOG_LEVEL", "INFO").upper(),
         risk=risk,
         strategy=strategy,
+        volumetric_ob=volumetric_ob,
     )

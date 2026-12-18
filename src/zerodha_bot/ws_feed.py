@@ -6,9 +6,10 @@ import logging
 import threading
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
-from .candle_aggregator import Candle1mAggregator
+from .candle_aggregator import Candle1mAggregator, Candle5mAggregator
+from .volumetric_order_blocks import to_ist
 
 
 @dataclass(frozen=True)
@@ -32,14 +33,17 @@ class KiteWebSocketFeed:
         aggregator: Candle1mAggregator,
         ticker_instance: Optional[Any] = None,
         logger: Optional[logging.Logger] = None,
+        aggregator_5m: Optional[Candle5mAggregator] = None,
     ) -> None:
         self._log = logger or logging.getLogger("zerodha_bot.ws")
         self._aggregator = aggregator
+        self._aggregator_5m = aggregator_5m
         self._lock = threading.Lock()
         self._ticks: Dict[int, LiveTick] = {}
         self._subscribed_tokens: Set[int] = set()
         self._connected = False
         self._stopped = False
+        self._tick_callback: Optional[Callable[[LiveTick], None]] = None
 
         if ticker_instance is not None:
             self._kws = ticker_instance
@@ -56,6 +60,10 @@ class KiteWebSocketFeed:
         self._kws.on_connect = self._on_connect
         self._kws.on_close = self._on_close
         self._kws.on_error = self._on_error
+
+    def set_tick_callback(self, callback: Optional[Callable[[LiveTick], None]]) -> None:
+        """Register an optional listener invoked on each valid incoming LiveTick."""
+        self._tick_callback = callback
 
     @property
     def is_connected(self) -> bool:
@@ -137,6 +145,8 @@ class KiteWebSocketFeed:
 
             if ltp > 0:
                 self._aggregator.on_quote(tok, ltp, vol, oi, ts)
+                if self._aggregator_5m is not None:
+                    self._aggregator_5m.on_quote(tok, ltp, vol, oi, to_ist(ts))
 
             tick = LiveTick(
                 instrument_token=tok,
@@ -149,3 +159,8 @@ class KiteWebSocketFeed:
             )
             with self._lock:
                 self._ticks[tok] = tick
+            if self._tick_callback is not None and ltp > 0:
+                try:
+                    self._tick_callback(tick)
+                except Exception:
+                    pass

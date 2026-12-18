@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 class BotMode(str, Enum):
@@ -64,6 +64,7 @@ class Bar1m:
 
 # Backward-compatible alias
 SpotBar = Bar1m
+Bar5m = Bar1m
 
 
 @dataclass(frozen=True)
@@ -175,6 +176,29 @@ class TradeSignal:
     reason: str
     timestamp: datetime
     metadata: Dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ArmedTrigger:
+    """Pre-calculated ATM/ITM option entry trigger armed for instant WebSocket execution."""
+
+    underlying: str
+    direction: SignalDirection
+    option_type: OptionType
+    contract: OptionQuote
+    priority: int  # 0 = ATM (highest priority), 1 = 1-step ITM
+    trigger_price: float
+    top_ma_label: str
+    opt_vwap: float
+    opt_vol_avg: float
+    last_closed_opt_vol: int
+    fut_token: int
+    fut_vol_avg: float
+    last_closed_fut_vol: int
+    confidence: float
+    reasons: Tuple[str, ...]
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    armed_at: Optional[datetime] = None
 
 
 @dataclass(frozen=True)

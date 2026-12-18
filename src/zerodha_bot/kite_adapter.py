@@ -12,11 +12,12 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .candle_aggregator import Candle1mAggregator
+from .candle_aggregator import Candle1mAggregator, Candle5mAggregator
 from .config import UnderlyingSpec
 from .ws_feed import KiteWebSocketFeed
 from .models import (
     Bar1m,
+    Bar5m,
     FuturesContract,
     OptionChainSnapshot,
     OptionQuote,
@@ -26,6 +27,13 @@ from .models import (
     OrderStatus,
     OrderType,
     Side,
+)
+from .volumetric_order_blocks import (
+    IST,
+    NIFTY_SPOT_TOKEN,
+    drop_unclosed_5m_bars,
+    select_active_futures_row,
+    to_ist,
 )
 
 
@@ -101,6 +109,24 @@ class BrokerClient(ABC):
     ) -> List[Bar1m]:
         """Return closed 1-minute OHLCV bars (warmed up >= 200 bars when available)."""
 
+    def get_spot_instrument_token(self, spot_symbol: str) -> Optional[int]:
+        """Return Kite instrument_token for an index spot symbol when known."""
+        if spot_symbol == "NSE:NIFTY 50":
+            return NIFTY_SPOT_TOKEN
+        return None
+
+    def get_5m_bars(
+        self,
+        instrument_token: int,
+        exchange: str,
+        tradingsymbol: str,
+        lookback_days: int = 5,
+        now_ist: Optional[datetime] = None,
+        force_refresh: bool = False,
+    ) -> List[Bar5m]:
+        """Return closed 5-minute OHLCV bars aligned to Asia/Kolkata."""
+        return []
+
     @abstractmethod
     def get_quote_ltp(self, exchange: str, tradingsymbol: str) -> float:
         """Fetch latest traded price for an option contract."""
@@ -137,6 +163,22 @@ class BrokerClient(ABC):
 
     def close(self) -> None:
         """Release any background connections (e.g., WebSocket)."""
+        return None
+
+    def get_forming_1m_bar(self, instrument_token: int) -> Optional[Bar1m]:
+        """Return currently forming 1-minute bar if live aggregation is active."""
+        return None
+
+    def get_fresh_ws_tick(self, instrument_token: int) -> Optional[Any]:
+        """Return fresh WebSocket LiveTick if available."""
+        return None
+
+    def ensure_ws_subscribed(self, tokens: List[int]) -> None:
+        """Ensure tokens are subscribed on live WebSocket feed if active."""
+        return None
+
+    def set_ws_tick_callback(self, callback: Any) -> None:
+        """Register optional tick listener for instant entry trigger evaluation."""
         return None
 
 
@@ -182,8 +224,9 @@ class KiteConnectClient(BrokerClient):
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         self._instruments_by_exchange: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         self._baseline_oi: Dict[str, int] = {}
-        self._baseline_oi_date: date = date.today()
+        self._baseline_oi_date: date = datetime.now(IST).date()
         self._aggregator = Candle1mAggregator(max_bars=320)
+        self._aggregator_5m = Candle5mAggregator(max_bars=600)
         self._hist_min_interval = hist_min_interval_sec
         self._last_hist_call_ts = 0.0
         self._retry_attempts = max(1, retry_attempts)
@@ -192,12 +235,33 @@ class KiteConnectClient(BrokerClient):
 
         self._ws: Optional[KiteWebSocketFeed] = ws_feed
         if self._ws is None and enable_websocket and api_key and access_token:
-            self._ws = KiteWebSocketFeed(api_key, access_token, self._aggregator)
+            self._ws = KiteWebSocketFeed(
+                api_key,
+                access_token,
+                self._aggregator,
+                aggregator_5m=self._aggregator_5m,
+            )
             self._ws.start()
 
     def close(self) -> None:
         if self._ws is not None:
             self._ws.stop()
+
+    def get_forming_1m_bar(self, instrument_token: int) -> Optional[Bar1m]:
+        return self._aggregator.get_forming_bar(instrument_token)
+
+    def get_fresh_ws_tick(self, instrument_token: int) -> Optional[Any]:
+        if self._ws is None:
+            return None
+        return self._ws.get_fresh_tick(instrument_token)
+
+    def ensure_ws_subscribed(self, tokens: List[int]) -> None:
+        if self._ws is not None:
+            self._ws.ensure_subscribed(tokens)
+
+    def set_ws_tick_callback(self, callback: Any) -> None:
+        if self._ws is not None:
+            self._ws.set_tick_callback(callback)
 
     def _retry_read(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
         last_exc: Optional[Exception] = None
@@ -241,7 +305,7 @@ class KiteConnectClient(BrokerClient):
             ) from exc
 
     def _load_instruments(self, exchange: str) -> List[Dict[str, Any]]:
-        today = date.today()
+        today = datetime.now(IST).date()
         if today != self._baseline_oi_date:
             self._baseline_oi.clear()
             self._baseline_oi_date = today
@@ -278,8 +342,16 @@ class KiteConnectClient(BrokerClient):
             return date.fromisoformat(raw_expiry[:10])
         return None
 
-    def _find_nearest_futures_row(self, spec: UnderlyingSpec) -> Dict[str, Any]:
-        today = date.today()
+    def _find_nearest_futures_row(
+        self,
+        spec: UnderlyingSpec,
+        now_ist: Optional[datetime] = None,
+        rollover_on_expiry: bool = True,
+        rollover_cutoff: time = time(14, 0),
+        rollover_by_volume: bool = True,
+    ) -> Dict[str, Any]:
+        ref_ist = to_ist(now_ist) if now_ist is not None else datetime.now(IST)
+        today = ref_ist.date()
         instruments = self._load_instruments(spec.fo_exchange)
         futs: List[Tuple[date, Dict[str, Any]]] = []
         for row in instruments:
@@ -290,7 +362,63 @@ class KiteConnectClient(BrokerClient):
         if not futs:
             raise RuntimeError(f"No active FUT instruments found for {spec.symbol} on {spec.fo_exchange}")
         futs.sort(key=lambda x: x[0])
-        return futs[0][1]
+
+        vol_by_sym: Optional[Dict[str, int]] = None
+        if (
+            rollover_on_expiry
+            and rollover_by_volume
+            and futs[0][0] == today
+            and ref_ist.time() < rollover_cutoff
+            and len(futs) >= 2
+        ):
+            front_sym = str(futs[0][1]["tradingsymbol"])
+            next_sym = str(futs[1][1]["tradingsymbol"])
+            qkeys = [f"{spec.fo_exchange}:{front_sym}", f"{spec.fo_exchange}:{next_sym}"]
+            try:
+                qres = self._retry_read(self._kite.quote, qkeys)
+                vol_by_sym = {
+                    front_sym: int((qres.get(qkeys[0]) or {}).get("volume") or 0),
+                    next_sym: int((qres.get(qkeys[1]) or {}).get("volume") or 0),
+                }
+            except Exception:
+                vol_by_sym = None
+
+        return select_active_futures_row(
+            instruments=instruments,
+            fo_name=spec.fo_name,
+            now_ist=ref_ist,
+            rollover_on_expiry=rollover_on_expiry,
+            rollover_cutoff=rollover_cutoff,
+            rollover_by_volume=rollover_by_volume,
+            volume_by_symbol=vol_by_sym,
+        )
+
+    def resolve_active_futures_row(
+        self,
+        spec: UnderlyingSpec,
+        now_ist: Optional[datetime] = None,
+        rollover_on_expiry: bool = True,
+        rollover_cutoff: time = time(14, 0),
+        rollover_by_volume: bool = True,
+    ) -> Dict[str, Any]:
+        """Public helper to resolve active nearest/rolled-over futures instrument row."""
+        return self._find_nearest_futures_row(
+            spec,
+            now_ist=now_ist,
+            rollover_on_expiry=rollover_on_expiry,
+            rollover_cutoff=rollover_cutoff,
+            rollover_by_volume=rollover_by_volume,
+        )
+
+    def get_spot_instrument_token(self, spot_symbol: str) -> int:
+        if spot_symbol == "NSE:NIFTY 50":
+            return NIFTY_SPOT_TOKEN
+        exchange, _, tsym = spot_symbol.partition(":")
+        if exchange and tsym:
+            for row in self._load_instruments(exchange):
+                if row.get("tradingsymbol") == tsym:
+                    return int(row["instrument_token"])
+        raise RuntimeError(f"Spot instrument token not found for {spot_symbol}")
 
     def get_nearest_futures(self, spec: UnderlyingSpec) -> FuturesContract:
         row = self._find_nearest_futures_row(spec)
@@ -514,6 +642,81 @@ class KiteConnectClient(BrokerClient):
             self._aggregator.seed_history(instrument_token, bars)
 
         return self._aggregator.get_closed_bars(instrument_token, limit=lookback_bars)
+
+    def get_5m_bars(
+        self,
+        instrument_token: int,
+        exchange: str,
+        tradingsymbol: str,
+        lookback_days: int = 5,
+        now_ist: Optional[datetime] = None,
+        force_refresh: bool = False,
+    ) -> List[Bar5m]:
+        """Fetch closed 5-minute OHLCV bars in Asia/Kolkata (WS-backed with historical fallback)."""
+        ref_ist = to_ist(now_ist) if now_ist is not None else datetime.now(IST)
+        ws_live = self._ws is not None and self._ws.is_connected
+        if ws_live:
+            self._ws.ensure_subscribed([instrument_token])  # type: ignore[union-attr]
+
+        if (
+            not force_refresh
+            and self._aggregator_5m.is_warmed_up(instrument_token)
+            and ws_live
+        ):
+            bars = self._aggregator_5m.get_closed_bars(instrument_token, limit=500)
+            return drop_unclosed_5m_bars(bars, now_ist=ref_ist)
+
+        self._throttle_historical()
+        cal_days = max(lookback_days + 3, 7)
+        from_dt = (ref_ist - timedelta(days=cal_days)).replace(tzinfo=None)
+        to_dt = ref_ist.replace(tzinfo=None)
+        try:
+            candles = self._retry_read(
+                self._kite.historical_data,
+                instrument_token,
+                from_dt,
+                to_dt,
+                "5minute",
+                oi=True,
+            )
+        except TypeError:
+            candles = self._retry_read(
+                self._kite.historical_data,
+                instrument_token,
+                from_dt,
+                to_dt,
+                "5minute",
+            )
+        except Exception:
+            candles = []
+
+        parsed: List[Bar5m] = []
+        for c in candles:
+            raw_dt = c["date"]
+            if isinstance(raw_dt, datetime):
+                ts = to_ist(raw_dt).replace(second=0, microsecond=0)
+            else:
+                text = str(raw_dt).strip()
+                if text.endswith("Z"):
+                    text = text[:-1] + "+00:00"
+                ts = to_ist(datetime.fromisoformat(text)).replace(second=0, microsecond=0)
+            parsed.append(
+                Bar5m(
+                    timestamp=ts,
+                    open=float(c["open"]),
+                    high=float(c["high"]),
+                    low=float(c["low"]),
+                    close=float(c["close"]),
+                    volume=int(c.get("volume") or 0),
+                    oi=int(c.get("oi") or 0),
+                )
+            )
+
+        closed = drop_unclosed_5m_bars(parsed, now_ist=ref_ist)
+        if closed:
+            self._aggregator_5m.seed_history(instrument_token, closed)
+            return self._aggregator_5m.get_closed_bars(instrument_token, limit=500)
+        return []
 
     def get_quote_ltp(self, exchange: str, tradingsymbol: str) -> float:
         key = f"{exchange}:{tradingsymbol}"
@@ -891,6 +1094,42 @@ class SimulatedMarketFeed(BrokerClient):
         lookback_bars: int = 240,
     ) -> List[Bar1m]:
         return list(self._opt_bars.get(instrument_token, [])[-lookback_bars:])
+
+    def get_5m_bars(
+        self,
+        instrument_token: int,
+        exchange: str,
+        tradingsymbol: str,
+        lookback_days: int = 5,
+        now_ist: Optional[datetime] = None,
+        force_refresh: bool = False,
+    ) -> List[Bar5m]:
+        """Aggregate simulated 1-minute futures bars into closed 5-minute bars (Spot or Futures)."""
+        is_spot = instrument_token == NIFTY_SPOT_TOKEN or exchange == "NSE"
+        spec = UnderlyingSpec("NIFTY", "NSE:NIFTY 50", "NFO", "NIFTY", 50.0, 65, 1800, 3)
+        bars_1m = self._ensure_futures_history(spec)
+        buckets: Dict[datetime, List[Bar1m]] = {}
+        for b in bars_1m:
+            ts = to_ist(b.timestamp)
+            b_start = ts.replace(minute=ts.minute - (ts.minute % 5), second=0, microsecond=0)
+            buckets.setdefault(b_start, []).append(b)
+        out: List[Bar5m] = []
+        for ts in sorted(buckets.keys()):
+            grp = buckets[ts]
+            scale = 0.9995 if is_spot else 1.0
+            out.append(
+                Bar5m(
+                    timestamp=ts,
+                    open=round(grp[0].open * scale, 2),
+                    high=round(max(g.high for g in grp) * scale, 2),
+                    low=round(min(g.low for g in grp) * scale, 2),
+                    close=round(grp[-1].close * scale, 2),
+                    volume=0 if is_spot else sum(g.volume for g in grp),
+                    oi=grp[-1].oi,
+                )
+            )
+        ref_ist = to_ist(now_ist) if now_ist is not None else None
+        return drop_unclosed_5m_bars(out, now_ist=ref_ist)
 
     def get_quote_ltp(self, exchange: str, tradingsymbol: str) -> float:
         return self._last_quotes.get(f"{exchange}:{tradingsymbol}", 100.0)

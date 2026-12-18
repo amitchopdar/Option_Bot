@@ -1,6 +1,7 @@
 """Tests for DEMA(20), EMA(50), multi-strike selection, split volume, and partial 50% exits."""
 
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 from zerodha_bot.config import DEFAULT_UNDERLYINGS, StrategyConfig
 from zerodha_bot.indicators import (
@@ -59,9 +60,25 @@ def _bull_snapshot(spot: float = 24360.0, fut: float = 24375.0, atm: float = 243
             oi_change=20_000,
             volume=80_000,
         ),
+        atm - 50: OptionQuote(
+            tradingsymbol=f"NIFTY26DEC{int(atm - 50)}CE",
+            instrument_token=102,
+            exchange="NFO",
+            underlying="NIFTY",
+            expiry=date(2026, 12, 3),
+            strike=atm - 50,
+            option_type=OptionType.CE,
+            lot_size=75,
+            ltp=175.0,
+            bid=174.5,
+            ask=175.5,
+            oi=450_000,
+            oi_change=25_000,
+            volume=65_000,
+        ),
         atm + 50: OptionQuote(
             tradingsymbol=f"NIFTY26DEC{int(atm + 50)}CE",
-            instrument_token=102,
+            instrument_token=103,
             exchange="NFO",
             underlying="NIFTY",
             expiry=date(2026, 12, 3),
@@ -71,22 +88,6 @@ def _bull_snapshot(spot: float = 24360.0, fut: float = 24375.0, atm: float = 243
             ltp=105.0,
             bid=104.5,
             ask=105.5,
-            oi=450_000,
-            oi_change=25_000,
-            volume=65_000,
-        ),
-        atm + 100: OptionQuote(
-            tradingsymbol=f"NIFTY26DEC{int(atm + 100)}CE",
-            instrument_token=103,
-            exchange="NFO",
-            underlying="NIFTY",
-            expiry=date(2026, 12, 3),
-            strike=atm + 100,
-            option_type=OptionType.CE,
-            lot_size=75,
-            ltp=75.0,
-            bid=74.5,
-            ask=75.5,
             oi=900_000,
             oi_change=30_000,
             volume=50_000,
@@ -155,30 +156,34 @@ def test_stage2_dema20_ema50_split_volume_and_multi_strike_fallback() -> None:
         pcr_bull_min=1.0,
         option_volume_surge_multiplier=1.5,
         futures_volume_surge_multiplier=1.0,
-        crossover_lookback_bars=2,
     )
     strat = OptionBuyingStrategy(cfg)
     spec = DEFAULT_UNDERLYINGS["NIFTY"]
 
-    # Futures volume is 1.1x (>= 1.0x pass, would have failed old 1.5x rule!)
+    # Futures volume is 1.1x (>= 1.0x pass)
     fut_closes = [24200.0 + i * 2.5 for i in range(40)]
     fut_vols = [10_000] * 39 + [11_000]
     fut_bars = _make_bars_from_closes(fut_closes, volumes=fut_vols)
     snap = _bull_snapshot(spot=24290.0, fut=fut_closes[-1], atm=24350.0)
 
-    # Strong option breakout passing > VWAP, > EMA9, > DEMA20, > EMA50, and EMA10xDEMA20
-    opt_closes = [100.0] * 195 + [98.0, 97.0, 96.0, 96.0, 99.0, 106.0, 115.0, 125.0]
+    # 15-minute downtrend/base below all MAs (EMA50/EMA200 on top), then single breakout bar above top_ma!
+    base_15 = [99.0 - i * 0.4 for i in range(15)]  # 99.0 down to 93.4 -> strictly below MAs (~100+)
+    opt_closes = [102.0] * 185 + base_15 + [106.0]
     opt_vols = [5_000] * (len(opt_closes) - 1) + [10_000]  # 2.0x >= 1.5x
     good_opt_bars = _make_bars_from_closes(opt_closes, volumes=opt_vols)
 
-    # Flat bars for ATM (101) -> fails; ATM+50 (102) has valid crossover -> gets selected!
+    # Flat bars for ATM (101) -> fails; 1-step ITM ATM-50 (102) crosses top-most MA -> gets selected!
     flat_opt_bars = _make_bars_from_closes([100.0] * len(opt_closes), volumes=opt_vols)
     sig = strat.evaluate(spec, fut_bars, snap, {101: flat_opt_bars, 102: good_opt_bars})
     assert sig is not None
-    assert sig.contract.strike == 24400.0  # ATM+50 selected!
+    assert sig.contract.strike == 24300.0  # 1-step ITM (ATM-50) selected when ATM fails!
     assert sig.direction == SignalDirection.BULLISH_CE
-    assert sig.metadata["opt_close"] > sig.metadata["opt_dema20"]
-    assert sig.metadata["opt_close"] > sig.metadata["opt_ema50"]
+    assert sig.metadata["opt_close"] > sig.metadata["top_ma_value"]
+
+    # When BOTH ATM (101) and ITM (102) pass, ATM has strict priority!
+    sig_atm = strat.evaluate(spec, fut_bars, snap, {101: good_opt_bars, 102: good_opt_bars})
+    assert sig_atm is not None
+    assert sig_atm.contract.strike == 24350.0
 
     # Blocked if Futures volume < 1.0x
     low_fut = _make_bars_from_closes(fut_closes, volumes=[10_000] * 39 + [8_000])
@@ -188,10 +193,202 @@ def test_stage2_dema20_ema50_split_volume_and_multi_strike_fallback() -> None:
     low_opt = _make_bars_from_closes(opt_closes, volumes=[5_000] * (len(opt_closes) - 1) + [6_000])
     assert strat.evaluate(spec, fut_bars, snap, {102: low_opt}) is None
 
-    # Blocked if Option Close <= EMA(50) (elevated historical EMA50 above current breakout)
-    high_ema50_closes = [180.0] * 170 + [100.0] * 25 + [98.0, 97.0, 99.0, 106.0, 112.0]
-    high_ema50_bars = _make_bars_from_closes(high_ema50_closes, volumes=[5_000] * (len(high_ema50_closes) - 1) + [12_000])
-    assert strat.evaluate(spec, fut_bars, snap, {102: high_ema50_bars}) is None
+    # Blocked if price was falling from ABOVE top-most MA in the last 15 mins (bounce-from-top guard)
+    bounce_closes = [100.0] * 185 + [112.0, 111.0, 110.0] + [99.0 - i * 0.4 for i in range(12)] + [115.0]
+    bounce_bars = _make_bars_from_closes(bounce_closes, volumes=[5_000] * (len(bounce_closes) - 1) + [12_000])
+    assert strat.evaluate(spec, fut_bars, snap, {102: bounce_bars}) is None
+    assert "15mAboveTopMA" in strat.last_diagnostic
+
+    # Blocked if price crosses EMA10/DEMA20/EMA50 but is still BELOW top-most EMA(200)
+    # Put high-price warmup bars on yesterday so today's 09:15 session VWAP stays low (~99) while EMA(200) stays ~140+
+    yest_start = datetime(2026, 11, 30, 12, 0)
+    yest_bars = _make_bars_from_closes([180.0] * 170, volumes=[5_000] * 170, start_dt=yest_start)
+    today_closes = [102.0] * 15 + base_15 + [115.0]
+    today_bars = _make_bars_from_closes(
+        today_closes,
+        volumes=[5_000] * (len(today_closes) - 1) + [12_000],
+        start_dt=datetime(2026, 12, 1, 9, 15),
+    )
+    high_ema200_bars = yest_bars + today_bars
+    assert strat.evaluate(spec, fut_bars, snap, {102: high_ema200_bars}) is None
+    assert "<=TopMA(EMA200" in strat.last_diagnostic
+
+
+def test_15m_pullback_reversal_option_a_rules() -> None:
+    from zerodha_bot.indicators import check_15m_below_mas
+
+    cfg = StrategyConfig(
+        rsi_bull_max=100.0,
+        pcr_bull_min=1.0,
+        option_volume_surge_multiplier=1.5,
+        futures_volume_surge_multiplier=1.0,
+    )
+    strat = OptionBuyingStrategy(cfg)
+    spec = DEFAULT_UNDERLYINGS["NIFTY"]
+
+    fut_closes = [24200.0 + i * 2.5 for i in range(40)]
+    fut_bars = _make_bars_from_closes(fut_closes, volumes=[10_000] * 39 + [12_000])
+    snap = _bull_snapshot(spot=24290.0, fut=fut_closes[-1], atm=24350.0)
+
+    # Uptrend establishes EMA10 > DEMA20 > EMA50 > EMA200:
+    # 170 bars at 95 -> 25 bars climbing 100..124 -> peak at 124 (> top_ma),
+    # then 4-bar shallow pullback closing below EMA10/DEMA20 (117, 115, 114) while holding low > EMA50 (~107),
+    # then breakout bar 125 crossing above top-most MA!
+    uptrend = [95.0] * 175 + [100.0 + i for i in range(25)]  # ends at 124.0 (200 bars)
+    pullback_bars = [117.0, 115.0, 114.5, 115.5]  # closed below top_ma (~120), stayed well above 3rd MA EMA50 (~107)
+    breakout = [126.0]
+    closes = uptrend + pullback_bars + breakout
+    vols = [5_000] * (len(closes) - 1) + [11_000]
+    bars = [
+        Bar1m(
+            timestamp=datetime(2026, 12, 1, 9, 15) + timedelta(minutes=i),
+            open=c + 0.3 if c in pullback_bars else c - 0.5,
+            high=c + 0.5,
+            low=c - 0.3,
+            close=c,
+            volume=vols[i],
+        )
+        for i, c in enumerate(closes)
+    ]
+
+    sig = strat.evaluate(spec, fut_bars, snap, {101: bars})
+    assert sig is not None
+    assert "15mPullbackRevOK" in sig.reason
+
+    # Also test prepare_armed_triggers arms when breakout bar hasn't happened yet
+    armed = strat.prepare_armed_triggers(spec, fut_bars, snap, {101: bars[:-1]})
+    assert len(armed) == 1
+    assert armed[0].contract.strike == 24350.0
+
+    # Rejected if pullback wick touches the 3rd MA down (sorted_desc[2], e.g. EMA50 ~107)
+    touched_bars = list(bars)
+    bad_bar = touched_bars[-2]
+    touched_bars[-2] = Bar1m(bad_bar.timestamp, bad_bar.open, bad_bar.high, 102.0, bad_bar.close, bad_bar.volume)
+    assert strat.evaluate(spec, fut_bars, snap, {101: touched_bars}) is None
+    assert "15mAboveTopMA" in strat.last_diagnostic
+
+    # Rejected if price merely stayed/tapped above top_ma without closing below top_ma
+    tap_closes = list(uptrend) + [128.0, 129.0, 130.0, 131.0]
+    ok_tap, _ = check_15m_below_mas(
+        tap_closes,
+        ema_series(tap_closes, 10),
+        dema_series(tap_closes, 20),
+        ema_series(tap_closes, 50),
+        ema_series(tap_closes, 200),
+        end_exclusive=len(tap_closes),
+        lows=[c - 2.0 for c in tap_closes],
+    )
+    assert ok_tap is False
+
+
+def test_precalculated_armed_triggers_and_instant_ws_execution(tmp_path: Path) -> None:
+    from zerodha_bot.bot import TradingBot
+    from zerodha_bot.config import BotConfig, VolumetricOBConfig
+    from zerodha_bot.kite_adapter import BrokerClient
+    from zerodha_bot.models import BotMode, OrderRequest, OrderResult, OrderStatus, OrderType, Side
+    from zerodha_bot.ws_feed import LiveTick
+
+    class _MockWSBroker(BrokerClient):
+        def __init__(self, bars_by_tok: dict[int, list[Bar1m]], fut_bars: list[Bar1m]) -> None:
+            self._bars_by_tok = bars_by_tok
+            self._fut_bars = fut_bars
+            self.orders: list[OrderRequest] = []
+            self.subscribed: list[int] = []
+            self.tick_cb = None
+
+        def validate_session(self) -> bool:
+            return True
+
+        def get_nearest_futures(self, spec) -> FuturesContract:
+            return FuturesContract("NIFTY26DECFUT", 999, "NFO", "NIFTY", date(2026, 12, 31), 65, 24350.0, 500000, 4000000)
+
+        def get_weekly_option_chain(self, spec, strikes_each_side: int = 8) -> OptionChainSnapshot:
+            return _bull_snapshot(spot=24290.0, fut=24350.0, atm=24350.0)
+
+        def get_1m_bars(self, instrument_token: int, exchange: str, tradingsymbol: str, lookback_bars: int = 240) -> list[Bar1m]:
+            if instrument_token == 999:
+                return list(self._fut_bars[-lookback_bars:])
+            return list(self._bars_by_tok.get(instrument_token, [])[-lookback_bars:])
+
+        def get_quote_ltp(self, exchange: str, tradingsymbol: str) -> float:
+            return 112.0
+
+        def place_order(self, request: OrderRequest) -> OrderResult:
+            self.orders.append(request)
+            if request.order_type in (OrderType.SL, OrderType.SLM):
+                return OrderResult("SL-1", OrderStatus.OPEN, request.tradingsymbol, request.side, request.order_type, request.quantity, request.trigger_price, datetime.now(), request.tag)
+            return OrderResult("ORD-1", OrderStatus.COMPLETE, request.tradingsymbol, request.side, request.order_type, request.quantity, request.price or 112.0, datetime.now(), request.tag)
+
+        def modify_order(self, order_id: str, trigger_price: float = 0.0, price: float = 0.0, quantity: int = 0) -> bool:
+            return True
+
+        def cancel_order(self, order_id: str) -> bool:
+            return True
+
+        def get_order_status(self, order_id: str) -> OrderResult | None:
+            return None
+
+        def find_order_by_tag(self, tag: str) -> OrderResult | None:
+            return None
+
+        def get_net_positions(self) -> dict[str, int]:
+            return {}
+
+        def get_available_margin(self) -> float:
+            return 200_000.0
+
+        def ensure_ws_subscribed(self, tokens: list[int]) -> None:
+            self.subscribed = list(tokens)
+
+        def set_ws_tick_callback(self, callback) -> None:
+            self.tick_cb = callback
+
+        def get_forming_1m_bar(self, instrument_token: int) -> Bar1m | None:
+            # Simulate live forming 1m bar volume surge on ATM (101)
+            if instrument_token == 101:
+                return Bar1m(datetime(2026, 12, 1, 10, 30), 94.0, 112.0, 94.0, 111.0, volume=10_000)
+            return None
+
+    fut_closes = [24200.0 + i * 2.5 for i in range(40)]
+    fut_bars = _make_bars_from_closes(fut_closes, volumes=[10_000] * 39 + [12_000])
+    # ATM (101) and ITM (102) both sitting below MAs for 15 mins (not yet crossed!)
+    base_15 = [99.0 - i * 0.4 for i in range(15)]
+    armed_closes = [102.0] * 185 + base_15
+    armed_bars = _make_bars_from_closes(armed_closes, volumes=[5_000] * len(armed_closes))
+
+    broker = _MockWSBroker({101: armed_bars, 102: armed_bars}, fut_bars)
+    cfg = BotConfig(
+        mode=BotMode.LIVE,
+        use_simulated_feed=False,
+        underlyings=["NIFTY"],
+        db_path=str(tmp_path / "bot.sqlite"),
+        enable_broker_sl_order=False,
+        strategy=StrategyConfig(rsi_bull_max=100.0, pcr_bull_min=1.0, option_volume_surge_multiplier=1.5),
+        volumetric_ob=VolumetricOBConfig(enabled=False, mode="OFF"),
+    )
+    bot = TradingBot(cfg, broker=broker)
+    try:
+        # Cycle 1: price hasn't crossed top_ma yet -> arms ATM (101) & ITM (102)
+        rep = bot.run_cycle(override_now=datetime(2026, 12, 1, 10, 30))
+        assert rep.orders_opened == 0
+        assert 101 in broker.subscribed and 102 in broker.subscribed
+        assert len(bot._armed_triggers["NIFTY"]) == 2
+        atm_trig = bot._armed_triggers["NIFTY"][0]
+        assert atm_trig.contract.strike == 24350.0  # priority 0 = ATM
+
+        # Incoming live WebSocket tick crosses trigger_price -> wakes main thread & executes Marketable LIMIT immediately!
+        tick_price = atm_trig.trigger_price + 2.0
+        broker.tick_cb(LiveTick(101, tick_price, 100_000, 300_000, tick_price - 0.5, tick_price + 0.5, datetime.now()))
+        assert bot._trigger_wake_event.is_set() is True
+
+        opened = bot._process_pending_ws_triggers(override_now=datetime(2026, 12, 1, 10, 30, 5))
+        assert opened == 1
+        assert len(bot.open_positions) == 1
+        assert bot.open_positions[0].strike == 24350.0
+        assert broker.orders[0].order_type == OrderType.LIMIT  # Marketable LIMIT
+        assert "NIFTY" not in bot._armed_triggers  # Disarmed after entry!
+    finally:
+        bot.close()
 
 
 def test_trailing_sl_10_pct_post_15_pct_and_ema10_close_exit() -> None:
@@ -236,7 +433,7 @@ def test_trailing_sl_10_pct_post_15_pct_and_ema10_close_exit() -> None:
     # Pullback to 125.5 -> TRAILING_SL exits full position
     assert strat.check_exit(pos, 125.5, []) == "TRAILING_SL"
 
-    # Separate check: closed 1m option candle below EMA(10) exits immediately
+    # Separate check: EXIT_EMA10_MODE defaults to OFF (does NOT exit on 1m close < EMA10)
     pos_ema = Position(
         position_id="POS-EMA",
         underlying="NIFTY",
@@ -258,7 +455,58 @@ def test_trailing_sl_10_pct_post_15_pct_and_ema10_close_exit() -> None:
         entry_order_id="ORD-EMA",
     )
     bars_below_ema10 = _make_bars_from_closes([110.0] * 12 + [104.0])
-    assert strat.check_exit(pos_ema, 104.0, bars_below_ema10) == "OPT_1M_BELOW_EMA10"
+    assert strat.check_exit(pos_ema, 104.0, bars_below_ema10) is None
+
+    # When EXIT_EMA10_MODE="PRE_TRAILING", cuts weak trades before +15% but ignores EMA10 once Chandelier activates
+    strat_pre = OptionBuyingStrategy(StrategyConfig(exit_ema10_mode="PRE_TRAILING"))
+    assert strat_pre.check_exit(pos_ema, 104.0, bars_below_ema10) == "OPT_1M_BELOW_EMA10"
+
+    # Chandelier Trail + Breakeven Lock + Multi-lot TP1
+    # First 17 bars are pre-entry (even with high=136 before entry, since_ts ignores pre-entry highs!)
+    bars_chand = [
+        Bar1m(
+            timestamp=datetime(2026, 12, 1, 10, 0) + timedelta(minutes=i),
+            open=100.0 + i * 2.0,
+            high=102.0 + i * 2.0,  # steady ~4pt range -> ATR ~ 4.0
+            low=98.0 + i * 2.0,
+            close=101.0 + i * 2.0,
+            volume=10_000,
+        )
+        for i in range(18)  # ends at 10:17
+    ]
+    pos_chand = Position(
+        position_id="POS-CHAND",
+        underlying="NIFTY",
+        tradingsymbol="NIFTY26DEC24350CE",
+        exchange="NFO",
+        expiry=date(2026, 12, 3),
+        strike=24350.0,
+        option_type=OptionType.CE,
+        quantity=195,  # 3 lots * 65
+        lot_size=65,
+        initial_quantity=195,
+        entry_price=100.0,
+        current_price=100.0,
+        stop_loss=80.0,
+        target=115.0,
+        highest_price=100.0,
+        trailing_active=False,
+        opened_at=datetime(2026, 12, 1, 10, 18),
+        entry_order_id="ORD-CHAND",
+    )
+    strat_chand = OptionBuyingStrategy(StrategyConfig())
+    # At +16% (116.0), Breakeven + Chandelier activate; 116 - 2*4 = 108 >= 102 breakeven floor
+    assert strat_chand.check_exit(pos_chand, 116.0, bars_chand) is None
+    assert pos_chand.trailing_active is True
+    assert 102.0 <= pos_chand.stop_loss < 116.0
+
+    # At +26% (126.0 >= 25% TP1), check_partial_tp recommends selling 1 lot (65 of 195)
+    assert strat_chand.check_partial_tp(pos_chand, 126.0) == 65
+
+    # Above +30% (140.0), Chandelier tightens from k=2.0 to k=1.2 -> tighter SL (~140 - 1.2*4 = 135.2)
+    assert strat_chand.check_exit(pos_chand, 140.0, bars_chand) is None
+    assert pos_chand.stop_loss >= 134.0
+    assert strat_chand.check_exit(pos_chand, pos_chand.stop_loss - 0.5, bars_chand) == "TRAILING_SL"
 
 
 def test_tuned_defaults_and_strategy_diagnostic_messages() -> None:

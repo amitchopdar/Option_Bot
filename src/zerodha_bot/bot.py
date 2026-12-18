@@ -2,24 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import threading
 import time as time_mod
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
-from .config import BotConfig
+from .config import BotConfig, UnderlyingSpec
 from .execution import ExecutionEngine
 from .kite_adapter import BrokerClient, KiteConnectClient, SimulatedMarketFeed
-from .models import Bar1m, BotMode, OptionType, Position
+from .models import ArmedTrigger, Bar1m, BotMode, OptionChainSnapshot, OptionType, Position, TradeSignal
 from .notifier import Notifier, NullNotifier, TelegramNotifier
 from .option_chain import OptionChainAnalyzer
 from .risk import RiskManager
 from .storage import BotStorage
 from .strategy import OptionBuyingStrategy
 from .telegram_control import TelegramCommandHandler, update_env_key
+from .volumetric_order_blocks import VolumetricOrderBlockEngine, floor_5m, to_ist
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -74,6 +77,23 @@ class TradingBot:
         self._morning_login_prompted_date: Optional[date] = None
         self._token_refreshed_date: Optional[date] = None
         self._auth_blocked_today: bool = False
+        self._ob_engines: Dict[str, VolumetricOrderBlockEngine] = {}
+        self._last_ob_bucket: Dict[str, datetime] = {}
+        self._trigger_lock = threading.Lock()
+        self._trigger_wake_event = threading.Event()
+        self._armed_triggers: Dict[str, List[ArmedTrigger]] = {}
+        self._pending_trigger_hits: List[Tuple[ArmedTrigger, float, int, int]] = []
+
+        if config.volumetric_ob.enabled and config.volumetric_ob.mode.upper() != "OFF":
+            state_dir = Path(config.volumetric_ob.state_dir)
+            if config.volumetric_ob.state_dir == "data/ob_state" and config.db_path != "data/zerodha_bot.sqlite":
+                state_dir = Path(config.db_path).parent / "ob_state"
+            if "NIFTY" in config.underlyings:
+                self._ob_engines["NIFTY"] = VolumetricOrderBlockEngine(
+                    config=config.volumetric_ob,
+                    underlying="NIFTY",
+                    state_path=state_dir / "volumetric_obs_nifty.json",
+                )
 
         self._broker: Optional[BrokerClient] = None
         if tg_handler is not None:
@@ -103,6 +123,7 @@ class TradingBot:
             self._init_live_broker(config.kite_access_token, wait_for_auth=wait_for_auth)
 
         assert self._broker is not None
+        self._broker.set_ws_tick_callback(self._on_ws_tick)
         self._execution = ExecutionEngine(config, self._broker)
         self._notifier.send(
             "OPTION-BOT STARTED",
@@ -131,6 +152,125 @@ class TradingBot:
             f"Total Daily PnL: INR {self._risk.total_daily_pnl(self._open_positions):.2f}\n"
             f"Open Positions:\n{pos_block}"
         )
+
+    def _on_ws_tick(self, tick: Any) -> None:
+        """WebSocket tick listener: checks pre-calculated ATM/ITM triggers and wakes main thread."""
+        if self._paused or self._broker is None:
+            return
+        tok = int(getattr(tick, "instrument_token", 0) or 0)
+        ltp = float(getattr(tick, "ltp", 0.0) or 0.0)
+        if tok <= 0 or ltp <= 0:
+            return
+
+        with self._trigger_lock:
+            matched: Optional[ArmedTrigger] = None
+            for triggers in self._armed_triggers.values():
+                for trig in triggers:
+                    if trig.contract.instrument_token == tok:
+                        matched = trig
+                        break
+                if matched is not None:
+                    break
+
+            if matched is None:
+                return
+            if ltp <= matched.trigger_price or ltp <= matched.opt_vwap:
+                return
+
+            opt_forming = self._broker.get_forming_1m_bar(tok)
+            opt_forming_vol = opt_forming.volume if opt_forming is not None else 0
+            eff_opt_vol = max(matched.last_closed_opt_vol, opt_forming_vol)
+            if eff_opt_vol < self._cfg.strategy.option_volume_surge_multiplier * matched.opt_vol_avg:
+                return
+
+            fut_forming = self._broker.get_forming_1m_bar(matched.fut_token) if matched.fut_token else None
+            fut_forming_vol = fut_forming.volume if fut_forming is not None else 0
+            eff_fut_vol = max(matched.last_closed_fut_vol, fut_forming_vol)
+            if eff_fut_vol < self._cfg.strategy.futures_volume_surge_multiplier * matched.fut_vol_avg:
+                return
+
+            ask = float(getattr(tick, "ask", 0.0) or 0.0)
+            fill_hint = ask if ask > 0 else ltp
+            self._pending_trigger_hits.append((matched, fill_hint, eff_opt_vol, eff_fut_vol))
+            self._trigger_wake_event.set()
+
+    def _execute_signal_entry(self, signal: TradeSignal, spec: UnderlyingSpec, now: datetime) -> bool:
+        """Persist signal, run RiskManager, and open position. Returns True if opened."""
+        self._storage.log_signal(signal)
+        avail_margin = self._execution.get_available_margin()
+        decision = self._risk.evaluate_entry(
+            signal, spec, self._open_positions, avail_margin, now
+        )
+        if not decision.allowed:
+            self._log.info(
+                "Signal skipped [%s %s]: %s",
+                signal.underlying,
+                signal.contract.tradingsymbol,
+                decision.reason,
+            )
+            return False
+
+        pos, orders = self._execution.open_position(signal, decision.quantity, now=now)
+        self._open_positions.append(pos)
+        self._risk.record_entry(now)
+        for ord_res in orders:
+            self._storage.log_order(ord_res, self._cfg.mode.value)
+        self._storage.upsert_position(pos, self._cfg.mode.value)
+        self._log.info(
+            "ENTRY [%s] BUY %d %s @ %.2f | SL=%.2f TGT=%.2f | Conf=%.2f (%s)",
+            pos.underlying,
+            pos.quantity,
+            pos.tradingsymbol,
+            pos.entry_price,
+            pos.stop_loss,
+            pos.target,
+            signal.confidence,
+            signal.reason,
+        )
+        self._notifier.send(
+            f"ENTRY {pos.underlying}",
+            f"BUY {pos.quantity} {pos.tradingsymbol} @ {pos.entry_price:.2f}\n"
+            f"SL: {pos.stop_loss:.2f} | TGT: {pos.target:.2f}\n"
+            f"Reason: {signal.reason}",
+        )
+        return True
+
+    def _process_pending_ws_triggers(self, override_now: Optional[datetime] = None) -> int:
+        """Process armed WebSocket trigger hits on the main thread with ATM priority."""
+        with self._trigger_lock:
+            hits = list(self._pending_trigger_hits)
+            self._pending_trigger_hits.clear()
+            self._trigger_wake_event.clear()
+
+        if not hits:
+            return 0
+
+        now = self._now_ist(override_now)
+        if not self._can_take_new_entries(now) or self._should_square_off(now):
+            return 0
+
+        # Strict ATM priority (priority=0 before priority=1)
+        hits.sort(key=lambda item: item[0].priority)
+        opened = 0
+        handled_underlyings: set[str] = set()
+        for trigger, fill_hint, eff_opt_vol, eff_fut_vol in hits:
+            if trigger.underlying in handled_underlyings:
+                continue
+            if any(p.underlying == trigger.underlying for p in self.open_positions):
+                with self._trigger_lock:
+                    self._armed_triggers.pop(trigger.underlying, None)
+                continue
+
+            spec = self._cfg.underlying_specs[trigger.underlying]
+            signal = self._strategy.build_signal_from_armed_trigger(
+                trigger, fill_hint, eff_opt_vol, eff_fut_vol, now=now
+            )
+            if self._execute_signal_entry(signal, spec, now):
+                opened += 1
+                handled_underlyings.add(trigger.underlying)
+                with self._trigger_lock:
+                    self._armed_triggers.pop(trigger.underlying, None)
+        return opened
 
     def _pause_entries(self) -> str:
         self._paused = True
@@ -178,6 +318,7 @@ class TradingBot:
 
         old_broker = self._broker
         self._broker = new_broker
+        self._broker.set_ws_tick_callback(self._on_ws_tick)
         if hasattr(self, "_execution"):
             self._execution = ExecutionEngine(self._cfg, self._broker)
         if old_broker is not None:
@@ -312,6 +453,82 @@ class TradingBot:
             return False
         return now.time() >= self._cfg.square_off_time
 
+    def _refresh_ob_context(
+        self,
+        symbol: str,
+        spec: UnderlyingSpec,
+        snapshot: OptionChainSnapshot,
+        now: datetime,
+        is_override_now: bool,
+    ) -> Optional[Dict[str, Any]]:
+        ob_engine = self._ob_engines.get(symbol)
+        if ob_engine is None or self._broker is None:
+            return None
+
+        now_ist = to_ist(now)
+        cur_bucket = floor_5m(now_ist)
+        prev_bucket = self._last_ob_bucket.get(symbol)
+        should_refresh = prev_bucket is None or (
+            cur_bucket > prev_bucket
+            and (is_override_now or (now_ist - cur_bucket).total_seconds() >= 2.0)
+        )
+
+        if should_refresh:
+            try:
+                fut_tok: Optional[int] = None
+                fut_exch = spec.fo_exchange
+                fut_tsym = ""
+                if hasattr(self._broker, "resolve_active_futures_row"):
+                    fut_row = self._broker.resolve_active_futures_row(  # type: ignore[attr-defined]
+                        spec,
+                        now_ist=now_ist,
+                        rollover_on_expiry=self._cfg.volumetric_ob.rollover_on_expiry,
+                        rollover_cutoff=self._cfg.volumetric_ob.rollover_time_ist,
+                        rollover_by_volume=self._cfg.volumetric_ob.rollover_by_volume,
+                    )
+                    fut_tok = int(fut_row["instrument_token"])
+                    fut_tsym = str(fut_row["tradingsymbol"])
+                elif snapshot.futures is not None:
+                    fut_tok = snapshot.futures.instrument_token
+                    fut_exch = snapshot.futures.exchange
+                    fut_tsym = snapshot.futures.tradingsymbol
+
+                spot_tok = self._broker.get_spot_instrument_token(spec.spot_symbol)
+                if fut_tok is not None and spot_tok is not None:
+                    spot_5m = self._broker.get_5m_bars(
+                        spot_tok,
+                        "NSE",
+                        spec.spot_symbol,
+                        lookback_days=self._cfg.volumetric_ob.lookback_days,
+                        now_ist=now_ist,
+                        force_refresh=(prev_bucket is not None),
+                    )
+                    fut_5m = self._broker.get_5m_bars(
+                        fut_tok,
+                        fut_exch,
+                        fut_tsym,
+                        lookback_days=self._cfg.volumetric_ob.lookback_days,
+                        now_ist=now_ist,
+                        force_refresh=(prev_bucket is not None),
+                    )
+                    if spot_5m and fut_5m:
+                        ob_engine.update(
+                            spot_5m,
+                            fut_5m,
+                            futures_symbol=fut_tsym,
+                            now_ist=now_ist,
+                        )
+                    self._last_ob_bucket[symbol] = cur_bucket
+            except Exception as exc:
+                self._log.warning(
+                    "Volumetric OB refresh failed for %s (fail-%s): %s",
+                    symbol,
+                    self._cfg.volumetric_ob.fail_mode,
+                    exc,
+                )
+
+        return ob_engine.get_context(snapshot.spot_price, now_ist=now_ist)
+
     def run_cycle(self, override_now: Optional[datetime] = None) -> CycleReport:
         now = self._now_ist(override_now)
         self._risk.reset_if_new_day(now)
@@ -385,6 +602,10 @@ class TradingBot:
                     metrics.support_strike,
                 )
 
+                ob_context = self._refresh_ob_context(
+                    symbol, spec, snapshot, now, is_override_now=(override_now is not None)
+                )
+
                 # Manage open positions for this underlying first
                 for pos in list(self.open_positions):
                     if pos.underlying != symbol:
@@ -433,7 +654,67 @@ class TradingBot:
                             f"Net PnL: INR {pos.realized_pnl:.2f} | Charges: INR {pos.charges:.2f}",
                         )
                     else:
-                        if pos.stop_loss > prev_sl:
+                        tp1_qty = self._strategy.check_partial_tp(pos, ltp)
+                        if tp1_qty:
+                            tp1_ord, net_tp1 = self._execution.partial_close_position(
+                                pos, tp1_qty, ltp, "TP1_PARTIAL_BOOK", now=now
+                            )
+                            pos.partial_profit_booked = True
+                            self._storage.log_order(tp1_ord, self._cfg.mode.value)
+                            self._log.info(
+                                "TP1 PARTIAL [%s] SELL %d %s @ %.2f | RemQty=%d | PartialNet=INR %.2f",
+                                pos.underlying,
+                                tp1_qty,
+                                pos.tradingsymbol,
+                                tp1_ord.average_price,
+                                pos.quantity,
+                                net_tp1,
+                            )
+                            self._notifier.send(
+                                f"TP1 PARTIAL {pos.underlying}",
+                                f"Booked {tp1_qty} {pos.tradingsymbol} @ {tp1_ord.average_price:.2f}\n"
+                                f"Remaining Qty: {pos.quantity} | Net: INR {net_tp1:.2f}",
+                            )
+
+                        ob_engine = self._ob_engines.get(symbol)
+                        if ob_engine is not None and ob_context is not None:
+                            try:
+                                is_overnight_chk = (
+                                    now.time() >= self._cfg.no_new_entry_after
+                                    and pos.expiry > now.date()
+                                )
+                                advice = self._strategy.evaluate_ob_position_management(
+                                    pos,
+                                    ob_engine,
+                                    ob_context,
+                                    is_overnight_check=is_overnight_chk,
+                                )
+                                if advice.get("should_partial_book") and pos.lot_size > 0:
+                                    half_lots = max(1, (pos.quantity // pos.lot_size) // 2)
+                                    sell_qty = min(pos.quantity - pos.lot_size, half_lots * pos.lot_size)
+                                    if sell_qty > 0:
+                                        part_ord, _ = self._execution.partial_close_position(
+                                            pos,
+                                            sell_qty,
+                                            ltp,
+                                            "OB_OPPOSING_PARTIAL_BOOK",
+                                            now=now,
+                                        )
+                                        pos.partial_profit_booked = True
+                                        self._storage.log_order(part_ord, self._cfg.mode.value)
+                                if (
+                                    advice.get("should_partial_book")
+                                    or advice.get("tighten_trailing_sl")
+                                    or advice.get("overnight_hold_warning")
+                                    or advice.get("shadow_would_partial_book")
+                                    or advice.get("shadow_overnight_warning")
+                                ):
+                                    self._log.info("OB_POSITION_ADVICE %s", json.dumps(advice, sort_keys=True))
+                            except Exception as exc:
+                                self._log.warning("OB position management warning (%s): %s", pos.tradingsymbol, exc)
+
+                        crossed_breakeven = prev_sl < pos.entry_price <= pos.stop_loss
+                        if pos.stop_loss > prev_sl and (crossed_breakeven or (pos.stop_loss - prev_sl) >= 0.50):
                             self._execution.sync_trailing_sl_with_broker(pos, prev_sl)
                             self._notifier.send(
                                 f"TRAILING SL {pos.underlying}",
@@ -443,11 +724,17 @@ class TradingBot:
 
                 self._open_positions = [p for p in self._open_positions if p.is_open]
 
-                if not self._can_take_new_entries(now):
+                if not self._can_take_new_entries(now) or any(
+                    p.underlying == symbol for p in self.open_positions
+                ):
+                    with self._trigger_lock:
+                        self._armed_triggers.pop(symbol, None)
                     continue
 
-                # Fetch 1m bars for all valid candidate strikes across CE (ATM, +50, +100) and PE (ATM, -50, -100)
+                # Fetch 1m bars for ATM and 1-step ITM candidate strikes
                 option_bars_by_token: Dict[int, Sequence[Bar1m]] = {}
+                forming_opt_vol_by_token: Dict[int, int] = {}
+                live_ltp_by_token: Dict[int, float] = {}
                 for opt_type in (OptionType.CE, OptionType.PE):
                     candidates = self._analyzer.select_candidate_contracts(
                         snapshot, spec, opt_type, self._cfg.strategy
@@ -463,55 +750,70 @@ class TradingBot:
                         self._storage.upsert_candles_1m(
                             cand.tradingsymbol, cand.exchange, "OPTION", obars[-5:]
                         )
+                        opt_form = self._broker.get_forming_1m_bar(cand.instrument_token)
+                        if opt_form is not None:
+                            forming_opt_vol_by_token[cand.instrument_token] = opt_form.volume
+                        ws_tick = self._broker.get_fresh_ws_tick(cand.instrument_token)
+                        if ws_tick is not None and getattr(ws_tick, "ltp", 0.0) > 0:
+                            live_ltp_by_token[cand.instrument_token] = float(ws_tick.ltp)
+
+                fut_form = (
+                    self._broker.get_forming_1m_bar(snapshot.futures.instrument_token)
+                    if snapshot.futures is not None
+                    else None
+                )
+                forming_fut_vol = fut_form.volume if fut_form is not None else 0
 
                 signal = self._strategy.evaluate(
-                    spec, fut_bars, snapshot, option_bars_by_token
+                    spec,
+                    fut_bars,
+                    snapshot,
+                    option_bars_by_token,
+                    ob_context=ob_context,
+                    ob_engine=self._ob_engines.get(symbol),
+                    forming_fut_vol=forming_fut_vol,
+                    forming_opt_vol_by_token=forming_opt_vol_by_token,
+                    live_ltp_by_token=live_ltp_by_token,
                 )
+                if self._strategy.last_ob_decision is not None:
+                    self._log.info(
+                        "OB_DECISION %s",
+                        json.dumps(self._strategy.last_ob_decision, sort_keys=True),
+                    )
                 if signal is None:
-                    if self._strategy.last_diagnostic:
+                    armed = self._strategy.prepare_armed_triggers(
+                        spec,
+                        fut_bars,
+                        snapshot,
+                        option_bars_by_token,
+                        ob_context=ob_context,
+                        ob_engine=self._ob_engines.get(symbol),
+                        now=now,
+                    )
+                    with self._trigger_lock:
+                        if armed:
+                            self._armed_triggers[symbol] = armed
+                        else:
+                            self._armed_triggers.pop(symbol, None)
+                    if armed:
+                        tokens = [t.contract.instrument_token for t in armed]
+                        if snapshot.futures is not None:
+                            tokens.append(snapshot.futures.instrument_token)
+                        self._broker.ensure_ws_subscribed(tokens)
+                        trig_desc = ", ".join(
+                            f"{t.contract.tradingsymbol}>={t.trigger_price:.2f}({t.top_ma_label})"
+                            for t in armed
+                        )
+                        self._log.info("[%s] Armed triggers | %s", symbol, trig_desc)
+                    elif self._strategy.last_diagnostic:
                         self._log.info("[%s] No signal | %s", symbol, self._strategy.last_diagnostic)
                     continue
 
+                with self._trigger_lock:
+                    self._armed_triggers.pop(symbol, None)
                 signals_generated += 1
-                self._storage.log_signal(signal)
-
-                avail_margin = self._execution.get_available_margin()
-                decision = self._risk.evaluate_entry(
-                    signal, spec, self._open_positions, avail_margin, now
-                )
-                if not decision.allowed:
-                    self._log.info(
-                        "Signal skipped [%s %s]: %s",
-                        signal.underlying,
-                        signal.contract.tradingsymbol,
-                        decision.reason,
-                    )
-                    continue
-
-                pos, orders = self._execution.open_position(signal, decision.quantity, now=now)
-                self._open_positions.append(pos)
-                self._risk.record_entry(now)
-                for ord_res in orders:
-                    self._storage.log_order(ord_res, self._cfg.mode.value)
-                self._storage.upsert_position(pos, self._cfg.mode.value)
-                orders_opened += 1
-                self._log.info(
-                    "ENTRY [%s] BUY %d %s @ %.2f | SL=%.2f TGT=%.2f | Conf=%.2f (%s)",
-                    pos.underlying,
-                    pos.quantity,
-                    pos.tradingsymbol,
-                    pos.entry_price,
-                    pos.stop_loss,
-                    pos.target,
-                    signal.confidence,
-                    signal.reason,
-                )
-                self._notifier.send(
-                    f"ENTRY {pos.underlying}",
-                    f"BUY {pos.quantity} {pos.tradingsymbol} @ {pos.entry_price:.2f}\n"
-                    f"SL: {pos.stop_loss:.2f} | TGT: {pos.target:.2f}\n"
-                    f"Reason: {signal.reason}",
-                )
+                if self._execute_signal_entry(signal, spec, now):
+                    orders_opened += 1
 
             except Exception as exc:
                 self._log.exception("Cycle error for %s: %s", symbol, exc)
@@ -550,7 +852,9 @@ class TradingBot:
                     if report.kill_switch_active and not self.open_positions:
                         self._log.warning("Kill-switch active and no open positions; stopping bot.")
                         break
-                time_mod.sleep(self._cfg.poll_interval_seconds)
+                woke = self._trigger_wake_event.wait(timeout=self._cfg.poll_interval_seconds)
+                if woke:
+                    self._process_pending_ws_triggers()
         except KeyboardInterrupt:
             self._log.info("Shutting down bot on keyboard interrupt.")
         return reports

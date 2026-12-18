@@ -83,7 +83,10 @@ class ExecutionEngine:
             self._paper_cash -= fill_price * quantity
         else:
             tag = f"zb_e_{uuid.uuid4().hex[:10]}"
-            if self._cfg.use_marketable_limit:
+            use_limit = self._cfg.use_marketable_limit or bool(
+                signal.metadata.get("prefer_marketable_limit")
+            )
+            if use_limit:
                 limit_price = round_to_tick(
                     signal.entry_price * (1.0 + self._cfg.limit_slippage_buffer_pct / 100.0)
                 )

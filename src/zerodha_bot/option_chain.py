@@ -97,7 +97,7 @@ class OptionChainAnalyzer:
     ) -> List[OptionQuote]:
         """
         Return all liquid contracts across configured offsets:
-        e.g. (0, 1, 2) -> ATM, ATM+50, ATM+100 for CE and ATM, ATM-50, ATM-100 for PE on NIFTY.
+        e.g. (0, -1) -> ATM, ATM-50 (1-step ITM) for CE and ATM, ATM+50 (1-step ITM) for PE on NIFTY.
         """
         book = snapshot.calls if option_type == OptionType.CE else snapshot.puts
         if not book:

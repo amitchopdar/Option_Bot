@@ -123,3 +123,17 @@ def test_select_candidate_contracts_ce_and_pe_offsets() -> None:
 
     assert [q.strike for q in ce_list] == [24350.0, 24400.0, 24450.0]
     assert [q.strike for q in pe_list] == [24350.0, 24300.0, 24250.0]
+
+    # Default StrategyConfig selects ATM + 1-step ITM only (ATM-50 for CE, ATM+50 for PE)
+    calls[24300.0] = _make_quote(24300.0, OptionType.CE, 165.0, oi=500_000, oi_change=20_000)
+    puts[24400.0] = _make_quote(24400.0, OptionType.PE, 160.0, oi=500_000, oi_change=20_000)
+    default_cfg = StrategyConfig()
+    assert default_cfg.candidate_strike_offsets == (0, -1)
+    assert [
+        q.strike
+        for q in analyzer.select_candidate_contracts(snap, DEFAULT_UNDERLYINGS["NIFTY"], OptionType.CE, default_cfg)
+    ] == [24350.0, 24300.0]
+    assert [
+        q.strike
+        for q in analyzer.select_candidate_contracts(snap, DEFAULT_UNDERLYINGS["NIFTY"], OptionType.PE, default_cfg)
+    ] == [24350.0, 24400.0]

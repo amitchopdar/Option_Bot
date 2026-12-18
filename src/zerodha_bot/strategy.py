@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import math
 from datetime import datetime
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 from .config import StrategyConfig, UnderlyingSpec
 from .indicators import (
+    chandelier_stop_long,
+    check_15m_below_mas,
     dema_series,
-    detect_any_golden_cross,
     ema_series,
     rsi,
     session_vwap,
+    top_most_ma_value,
     volume_sma,
 )
 from .kite_adapter import round_to_tick
 from .models import (
+    ArmedTrigger,
     Bar1m,
     ChainMetrics,
     OptionChainSnapshot,
@@ -27,27 +30,26 @@ from .models import (
     TradeSignal,
 )
 from .option_chain import OptionChainAnalyzer
+from .volumetric_order_blocks import VolumetricOrderBlockEngine
 
 
 class OptionBuyingStrategy:
     """
-    Stage 1 (Directional Bias & Multi-Strike Selection):
+    Stage 1 (Directional Bias & ATM/ITM Strike Selection):
     - Futures EMA(9) vs EMA(21), Futures Price vs Session VWAP, RSI(14)
     - Option Chain PCR_OI, intraday ΔOI flow, and OI wall check
-    - Evaluates candidate strikes: ATM, ATM+1*step, ATM+2*step for CE
-      and ATM, ATM-1*step, ATM-2*step for PE (ATM, ±50, ±100 on NIFTY)
+    - Evaluates candidate strikes in strict ATM-first priority:
+      ATM and ATM-50 (1-step ITM) for CE; ATM and ATM+50 (1-step ITM) for PE on NIFTY.
 
-    Stage 2 (1-Minute Option Contract Confirmation — ALL Required):
-    1. Volume Filter: Option 1m vol >= 1.5x 20-bar avg AND Futures 1m vol >= 1.0x 20-bar avg
-    2. Option Chart Confirmation: Close > Option VWAP (09:15 reset),
-       Close > EMA(9), Close > DEMA(20), and Close > EMA(50)
-    3. 1-Minute Golden Crossover: Any 1 of EMA(10)xDEMA(20), DEMA(20)xEMA(50),
-       or EMA(50)xEMA(200) within lookback window while Close > DEMA(20) & Close > EMA(50)
-
-    Exits (Full Position):
-    - Initial Stop-Loss (-20%)
-    - Once profit hits +15%, activate 10% Trailing SL from highest price reached
-    - Or exit immediately if a closed 1m option candle closes below EMA(10)
+    Stage 2 (Pre-Calculated Top-Most MA Trigger & Confirmation):
+    1. Volume Filter: max(last_closed, forming) Option 1m vol >= 1.2x 20-bar avg
+       AND Futures 1m vol >= 1.0x 20-bar avg
+    2. Option Chart Confirmation: Price > Option VWAP (09:15 reset)
+    3. 15-Minute Anti-Bounce Base: For the last 15 closed 1m candles, price never
+       closed above the top-most MA and stayed below >= 3 of {EMA10, DEMA20, EMA50, EMA200}
+       for >= 12/15 bars.
+    4. Top-Most MA Crossover: Entry triggers as soon as price crosses above
+       max(EMA10, DEMA20, EMA50, EMA200).
     """
 
     def __init__(
@@ -58,6 +60,7 @@ class OptionBuyingStrategy:
         self._cfg = config
         self._analyzer = analyzer or OptionChainAnalyzer()
         self.last_diagnostic: str = ""
+        self.last_ob_decision: Optional[Dict[str, Any]] = None
 
     def evaluate(
         self,
@@ -65,7 +68,13 @@ class OptionBuyingStrategy:
         futures_bars_1m: Sequence[Bar1m],
         snapshot: OptionChainSnapshot,
         option_bars_by_token: Dict[int, Sequence[Bar1m]],
+        ob_context: Optional[Dict[str, Any]] = None,
+        ob_engine: Optional[VolumetricOrderBlockEngine] = None,
+        forming_fut_vol: int = 0,
+        forming_opt_vol_by_token: Optional[Dict[int, int]] = None,
+        live_ltp_by_token: Optional[Dict[int, float]] = None,
     ) -> Optional[TradeSignal]:
+        self.last_ob_decision = None
         min_fut_bars = max(
             self._cfg.ema_slow, self._cfg.rsi_period + 1, self._cfg.volume_avg_period + 1
         )
@@ -111,6 +120,19 @@ class OptionBuyingStrategy:
             )
             return None
 
+        ob_reason_tag = ""
+        if ob_engine is not None and ob_context is not None:
+            ob_allowed, adj_conf, ob_reason_tag, ob_decision = ob_engine.evaluate_entry_gate(
+                direction, ob_context, confidence
+            )
+            self.last_ob_decision = ob_decision
+            if not ob_allowed:
+                self.last_diagnostic = (
+                    f"Stage1={direction.value}({confidence:.2f}) | OB_GATE: {ob_reason_tag}"
+                )
+                return None
+            confidence = adj_conf
+
         candidates = self._analyzer.select_candidate_contracts(
             snapshot, spec, opt_type, self._cfg
         )
@@ -119,21 +141,25 @@ class OptionBuyingStrategy:
             return None
 
         best: Optional[Tuple[OptionQuote, list[str], Dict[str, object]]] = None
-        best_score = -1.0
         rejections: list[str] = []
 
-        for idx, contract in enumerate(candidates):
+        for contract in candidates:
             opt_bars = option_bars_by_token.get(contract.instrument_token, [])
-            ok, stage2_reasons, meta = self._confirm_option_1m_chart(futures_bars_1m, opt_bars)
+            f_opt_vol = (forming_opt_vol_by_token or {}).get(contract.instrument_token, 0)
+            live_px = (live_ltp_by_token or {}).get(contract.instrument_token)
+            ok, stage2_reasons, meta = self._confirm_option_1m_chart(
+                futures_bars_1m,
+                opt_bars,
+                forming_fut_vol=forming_fut_vol,
+                forming_opt_vol=f_opt_vol,
+                live_ltp=live_px,
+            )
             if not ok:
                 rejections.append(f"{contract.tradingsymbol}:{meta.get('reason', 'Blocked')}")
                 continue
-            # Prefer closer-to-ATM slightly, and stronger option volume surge
-            vol_ratio = float(meta.get("opt_vol_ratio", self._cfg.option_volume_surge_multiplier))
-            rank_score = vol_ratio - idx * 0.1
-            if rank_score > best_score:
-                best_score = rank_score
-                best = (contract, stage2_reasons, meta)
+            # Strict ATM-first priority (candidates are ordered [ATM, 1-step ITM])
+            best = (contract, stage2_reasons, meta)
+            break
 
         if best is None:
             self.last_diagnostic = (
@@ -147,6 +173,8 @@ class OptionBuyingStrategy:
         trail_trigger = round_to_tick(entry * (1.0 + self._cfg.trailing_trigger_pct / 100.0))
 
         all_reasons = stage1_reasons + stage2_reasons
+        if ob_reason_tag:
+            all_reasons.append(ob_reason_tag)
         self.last_diagnostic = (
             f"SIGNAL={contract.tradingsymbol} Stage1={confidence:.2f} | {'; '.join(all_reasons)}"
         )
@@ -162,6 +190,20 @@ class OptionBuyingStrategy:
                 "max_pain": metrics.max_pain_strike,
             }
         )
+        if self.last_ob_decision is not None:
+            meta["ob_decision"] = self.last_ob_decision
+        if ob_context is not None:
+            meta["ob_context"] = {
+                "dist_to_supply_pts": ob_context.get("dist_to_supply_pts"),
+                "dist_to_demand_pts": ob_context.get("dist_to_demand_pts"),
+                "inside_supply_zone": ob_context.get("inside_supply_zone"),
+                "inside_demand_zone": ob_context.get("inside_demand_zone"),
+                "supply_vol_ratio": ob_context.get("supply_vol_ratio"),
+                "demand_vol_ratio": ob_context.get("demand_vol_ratio"),
+                "futures_symbol": ob_context.get("futures_symbol"),
+                "latest_basis": ob_context.get("latest_basis"),
+                "data_stale": ob_context.get("data_stale"),
+            }
 
         return TradeSignal(
             underlying=spec.symbol,
@@ -181,77 +223,291 @@ class OptionBuyingStrategy:
         self,
         futures_bars_1m: Sequence[Bar1m],
         option_bars_1m: Sequence[Bar1m],
+        forming_fut_vol: int = 0,
+        forming_opt_vol: int = 0,
+        live_ltp: Optional[float] = None,
     ) -> Tuple[bool, list[str], Dict[str, object]]:
-        """Validate split volume filter, > VWAP/EMA9/DEMA20/EMA50, and 1m Golden Crossover."""
-        if len(option_bars_1m) < 200:
-            return False, [], {"reason": f"Warmup({len(option_bars_1m)}<200)"}
+        """Validate split volume filter, > VWAP, 15m below >=3 MAs, and top-most MA cross."""
+        min_opt_bars = max(200, self._cfg.ma_below_lookback_bars + 1)
+        if len(option_bars_1m) < min_opt_bars:
+            return False, [], {"reason": f"Warmup({len(option_bars_1m)}<{min_opt_bars})"}
         if len(futures_bars_1m) < self._cfg.volume_avg_period + 1:
             return False, [], {"reason": f"FutBars({len(futures_bars_1m)})"}
 
-        # 1. Volume Filter: Option >= surge_mult AND Futures >= surge_mult
+        # 1. Volume Filter: max(last_closed, forming) Option & Futures >= surge multipliers
         fut_avg_vol = volume_sma(futures_bars_1m, self._cfg.volume_avg_period)
         opt_avg_vol = volume_sma(option_bars_1m, self._cfg.volume_avg_period)
         if not fut_avg_vol or fut_avg_vol <= 0 or not opt_avg_vol or opt_avg_vol <= 0:
             return False, [], {"reason": "ZeroVolAvg"}
 
-        fut_vol_ratio = round(futures_bars_1m[-1].volume / fut_avg_vol, 2)
-        opt_vol_ratio = round(option_bars_1m[-1].volume / opt_avg_vol, 2)
+        eff_fut_vol = max(futures_bars_1m[-1].volume, forming_fut_vol)
+        eff_opt_vol = max(option_bars_1m[-1].volume, forming_opt_vol)
+        fut_vol_ratio = round(eff_fut_vol / fut_avg_vol, 2)
+        opt_vol_ratio = round(eff_opt_vol / opt_avg_vol, 2)
 
         if opt_vol_ratio < self._cfg.option_volume_surge_multiplier:
             return False, [], {"reason": f"OptVol({opt_vol_ratio:.2f}x<{self._cfg.option_volume_surge_multiplier:.1f}x)"}
         if fut_vol_ratio < self._cfg.futures_volume_surge_multiplier:
             return False, [], {"reason": f"FutVol({fut_vol_ratio:.2f}x<{self._cfg.futures_volume_surge_multiplier:.1f}x)"}
 
-        # 2. Option Chart Confirmation: Close > VWAP, > EMA9, > DEMA20, and > EMA50
+        # 2. Option Chart Confirmation: Price > Option VWAP
         opt_closes = [b.close for b in option_bars_1m]
-        opt_close = opt_closes[-1]
+        opt_lows = [b.low for b in option_bars_1m]
+        using_live = live_ltp is not None and live_ltp > 0
+        eval_price = float(live_ltp) if using_live else opt_closes[-1]
         opt_vwap = session_vwap(option_bars_1m)
-        if opt_vwap is None or opt_close <= opt_vwap:
-            return False, [], {"reason": f"<=VWAP({opt_close:.1f}<={opt_vwap})"}
+        if opt_vwap is None or eval_price <= opt_vwap:
+            return False, [], {"reason": f"<=VWAP({eval_price:.1f}<={opt_vwap})"}
 
-        opt_ema9 = ema_series(opt_closes, 9)
         opt_ema10 = ema_series(opt_closes, 10)
         opt_dema20 = dema_series(opt_closes, 20)
         opt_ema50 = ema_series(opt_closes, 50)
         opt_ema200 = ema_series(opt_closes, 200)
 
-        if opt_close <= opt_ema9[-1]:
-            return False, [], {"reason": f"<=EMA9({opt_close:.1f}<={opt_ema9[-1]:.1f})"}
-        if opt_close <= opt_dema20[-1]:
-            return False, [], {"reason": f"<=DEMA20({opt_close:.1f}<={opt_dema20[-1]:.1f})"}
-        if opt_close <= opt_ema50[-1]:
-            return False, [], {"reason": f"<=EMA50({opt_close:.1f}<={opt_ema50[-1]:.1f})"}
-
-        # 3. 1-Minute Golden Crossover (Any 1 of EMA10xDEMA20, DEMA20xEMA50, EMA50xEMA200)
-        crossover = detect_any_golden_cross(
+        # 3. 15-Minute Anti-Bounce Base OR Shallow Pullback-Reversal (Option A)
+        end_excl = len(opt_closes) if using_live else (len(opt_closes) - 1)
+        base_ok, base_reason = check_15m_below_mas(
+            opt_closes,
             opt_ema10,
             opt_dema20,
             opt_ema50,
             opt_ema200,
-            lookback_bars=self._cfg.crossover_lookback_bars,
+            end_exclusive=end_excl,
+            lookback_bars=self._cfg.ma_below_lookback_bars,
+            min_below_bars=self._cfg.ma_below_min_bars,
+            min_mas_below=self._cfg.ma_below_min_count,
+            lows=opt_lows,
         )
-        if crossover is None:
-            return False, [], {"reason": f"NoCross({self._cfg.crossover_lookback_bars}m)"}
+        if not base_ok:
+            return False, [], {"reason": base_reason}
+
+        # 4. Top-Most MA Cross: Price must cross above max(EMA10, DEMA20, EMA50, EMA200)
+        top_ma, top_ma_label = top_most_ma_value(
+            opt_ema10[-1], opt_dema20[-1], opt_ema50[-1], opt_ema200[-1]
+        )
+        if eval_price <= top_ma:
+            return False, [], {"reason": f"<=TopMA({top_ma_label}:{eval_price:.1f}<={top_ma:.1f})"}
 
         reasons = [
             f"OptVol={opt_vol_ratio:.2f}x",
             f"FutVol={fut_vol_ratio:.2f}x",
-            "Opt>VWAP&EMA9&DEMA20&EMA50",
-            f"Cross={crossover}",
+            "Opt>VWAP",
+            base_reason,
+            f"CrossTopMA={top_ma_label}({top_ma:.2f})",
         ]
         meta: Dict[str, object] = {
             "fut_vol_ratio": fut_vol_ratio,
             "opt_vol_ratio": opt_vol_ratio,
-            "opt_close": round(opt_close, 2),
+            "opt_close": round(eval_price, 2),
             "opt_vwap": opt_vwap,
-            "opt_ema9": round(opt_ema9[-1], 2),
             "opt_ema10": round(opt_ema10[-1], 2),
             "opt_dema20": round(opt_dema20[-1], 2),
             "opt_ema50": round(opt_ema50[-1], 2),
             "opt_ema200": round(opt_ema200[-1], 2),
-            "crossover_fired": crossover,
+            "top_ma_label": top_ma_label,
+            "top_ma_value": round(top_ma, 2),
+            "crossover_fired": f"Price>{top_ma_label}",
         }
         return True, reasons, meta
+
+    def prepare_armed_triggers(
+        self,
+        spec: UnderlyingSpec,
+        futures_bars_1m: Sequence[Bar1m],
+        snapshot: OptionChainSnapshot,
+        option_bars_by_token: Dict[int, Sequence[Bar1m]],
+        ob_context: Optional[Dict[str, Any]] = None,
+        ob_engine: Optional[VolumetricOrderBlockEngine] = None,
+        now: Optional[datetime] = None,
+    ) -> list[ArmedTrigger]:
+        """
+        Pre-calculate ATM & 1-step ITM top-most MA entry trigger prices from Stage 1 + 15m base.
+        Returns triggers ordered by priority (0=ATM, 1=1-step ITM).
+        """
+        self.last_ob_decision = None
+        min_fut_bars = max(
+            self._cfg.ema_slow, self._cfg.rsi_period + 1, self._cfg.volume_avg_period + 1
+        )
+        if len(futures_bars_1m) < min_fut_bars:
+            return []
+
+        fut_closes = [b.close for b in futures_bars_1m]
+        fast_ema = ema_series(fut_closes, self._cfg.ema_fast)[-1]
+        slow_ema = ema_series(fut_closes, self._cfg.ema_slow)[-1]
+        cur_rsi = rsi(fut_closes, self._cfg.rsi_period)
+        fut_vwap = session_vwap(futures_bars_1m)
+        fut_avg_vol = volume_sma(futures_bars_1m, self._cfg.volume_avg_period)
+        if cur_rsi is None or fut_vwap is None or not fut_avg_vol or fut_avg_vol <= 0:
+            return []
+
+        fut_price = snapshot.futures_price if snapshot.futures_price > 0 else fut_closes[-1]
+        metrics = self._analyzer.compute_metrics(snapshot)
+
+        bull_score, bull_reasons = self._score_bullish(
+            fut_price, fast_ema, slow_ema, cur_rsi, fut_vwap, metrics
+        )
+        bear_score, bear_reasons = self._score_bearish(
+            fut_price, fast_ema, slow_ema, cur_rsi, fut_vwap, metrics
+        )
+
+        if bull_score >= bear_score and bull_score >= self._cfg.min_confidence:
+            direction = SignalDirection.BULLISH_CE
+            opt_type = OptionType.CE
+            confidence = bull_score
+            stage1_reasons = bull_reasons
+        elif bear_score > bull_score and bear_score >= self._cfg.min_confidence:
+            direction = SignalDirection.BEARISH_PE
+            opt_type = OptionType.PE
+            confidence = bear_score
+            stage1_reasons = bear_reasons
+        else:
+            return []
+
+        ob_reason_tag = ""
+        if ob_engine is not None and ob_context is not None:
+            ob_allowed, adj_conf, ob_reason_tag, ob_decision = ob_engine.evaluate_entry_gate(
+                direction, ob_context, confidence
+            )
+            self.last_ob_decision = ob_decision
+            if not ob_allowed:
+                return []
+            confidence = adj_conf
+
+        candidates = self._analyzer.select_candidate_contracts(
+            snapshot, spec, opt_type, self._cfg
+        )
+        if not candidates:
+            return []
+
+        fut_token = snapshot.futures.instrument_token if snapshot.futures is not None else 0
+        last_fut_vol = futures_bars_1m[-1].volume
+        base_reasons = list(stage1_reasons)
+        if ob_reason_tag:
+            base_reasons.append(ob_reason_tag)
+
+        armed: list[ArmedTrigger] = []
+        min_opt_bars = max(200, self._cfg.ma_below_lookback_bars)
+        for priority, contract in enumerate(candidates):
+            opt_bars = option_bars_by_token.get(contract.instrument_token, [])
+            if len(opt_bars) < min_opt_bars:
+                continue
+            opt_avg_vol = volume_sma(opt_bars, self._cfg.volume_avg_period)
+            opt_vwap = session_vwap(opt_bars)
+            if not opt_avg_vol or opt_avg_vol <= 0 or opt_vwap is None:
+                continue
+
+            opt_closes = [b.close for b in opt_bars]
+            opt_lows = [b.low for b in opt_bars]
+            opt_ema10 = ema_series(opt_closes, 10)
+            opt_dema20 = dema_series(opt_closes, 20)
+            opt_ema50 = ema_series(opt_closes, 50)
+            opt_ema200 = ema_series(opt_closes, 200)
+
+            base_ok, base_reason = check_15m_below_mas(
+                opt_closes,
+                opt_ema10,
+                opt_dema20,
+                opt_ema50,
+                opt_ema200,
+                end_exclusive=len(opt_closes),
+                lookback_bars=self._cfg.ma_below_lookback_bars,
+                min_below_bars=self._cfg.ma_below_min_bars,
+                min_mas_below=self._cfg.ma_below_min_count,
+                lows=opt_lows,
+            )
+            if not base_ok:
+                continue
+
+            top_ma, top_ma_label = top_most_ma_value(
+                opt_ema10[-1], opt_dema20[-1], opt_ema50[-1], opt_ema200[-1]
+            )
+            meta: Dict[str, Any] = {
+                "spot": snapshot.spot_price,
+                "futures": fut_price,
+                "fut_ema_fast": round(fast_ema, 2),
+                "fut_ema_slow": round(slow_ema, 2),
+                "fut_rsi": cur_rsi,
+                "fut_vwap": fut_vwap,
+                "pcr_oi": metrics.pcr_oi,
+                "max_pain": metrics.max_pain_strike,
+                "opt_vwap": opt_vwap,
+                "opt_ema10": round(opt_ema10[-1], 2),
+                "opt_dema20": round(opt_dema20[-1], 2),
+                "opt_ema50": round(opt_ema50[-1], 2),
+                "opt_ema200": round(opt_ema200[-1], 2),
+                "top_ma_label": top_ma_label,
+                "top_ma_value": round(top_ma, 2),
+                "base_15m": base_reason,
+                "prefer_marketable_limit": True,
+                "trigger_source": "WS_ARMED_TRIGGER",
+            }
+            if self.last_ob_decision is not None:
+                meta["ob_decision"] = self.last_ob_decision
+
+            armed.append(
+                ArmedTrigger(
+                    underlying=spec.symbol,
+                    direction=direction,
+                    option_type=opt_type,
+                    contract=contract,
+                    priority=priority,
+                    trigger_price=round(top_ma, 2),
+                    top_ma_label=top_ma_label,
+                    opt_vwap=opt_vwap,
+                    opt_vol_avg=opt_avg_vol,
+                    last_closed_opt_vol=opt_bars[-1].volume,
+                    fut_token=fut_token,
+                    fut_vol_avg=fut_avg_vol,
+                    last_closed_fut_vol=last_fut_vol,
+                    confidence=round(confidence, 3),
+                    reasons=tuple(base_reasons + [base_reason, f"CrossTopMA={top_ma_label}({top_ma:.2f})"]),
+                    metadata=meta,
+                    armed_at=now or datetime.now(),
+                )
+            )
+        return armed
+
+    def build_signal_from_armed_trigger(
+        self,
+        trigger: ArmedTrigger,
+        entry_price: float,
+        eff_opt_vol: int,
+        eff_fut_vol: int,
+        now: Optional[datetime] = None,
+    ) -> TradeSignal:
+        """Convert a fired ArmedTrigger into an actionable TradeSignal."""
+        stop_loss = round_to_tick(max(0.5, entry_price * (1.0 - self._cfg.stop_loss_pct / 100.0)))
+        trail_trigger = round_to_tick(entry_price * (1.0 + self._cfg.trailing_trigger_pct / 100.0))
+        opt_vol_ratio = round(eff_opt_vol / max(trigger.opt_vol_avg, 1.0), 2)
+        fut_vol_ratio = round(eff_fut_vol / max(trigger.fut_vol_avg, 1.0), 2)
+
+        reasons = list(trigger.reasons) + [
+            f"OptVol={opt_vol_ratio:.2f}x",
+            f"FutVol={fut_vol_ratio:.2f}x",
+            "Opt>VWAP",
+        ]
+        meta = dict(trigger.metadata)
+        meta.update(
+            {
+                "opt_close": round(entry_price, 2),
+                "opt_vol_ratio": opt_vol_ratio,
+                "fut_vol_ratio": fut_vol_ratio,
+                "crossover_fired": f"Price>{trigger.top_ma_label}",
+            }
+        )
+        return TradeSignal(
+            underlying=trigger.underlying,
+            direction=trigger.direction,
+            option_type=trigger.option_type,
+            contract=trigger.contract,
+            entry_price=round(entry_price, 2),
+            stop_loss=stop_loss,
+            target=trail_trigger,
+            confidence=trigger.confidence,
+            reason="; ".join(reasons),
+            timestamp=now or datetime.now(),
+            metadata=meta,
+        )
 
     def _score_bullish(
         self,
@@ -328,29 +584,107 @@ class OptionBuyingStrategy:
         option_bars_1m: Sequence[Bar1m],
     ) -> Optional[str]:
         """
-        Update trailing SL (activates 10% trail after +15% profit) and return
-        an exit reason if Stop-Loss, Trailing SL, or 1m close < EMA(10) triggers.
+        Manage Initial SL (-20%), Breakeven lock (+15%), Chandelier Trail
+        (Highest_High - k * ATR(14), tightening above +30%), optional Hard TP,
+        and configurable EMA(10) exit mode (OFF by default).
         """
         position.current_price = current_ltp
         if current_ltp > position.highest_price:
             position.highest_price = current_ltp
 
-        gain_pct = ((position.highest_price - position.entry_price) / position.entry_price) * 100.0
+        if position.entry_price > 0:
+            gain_pct = ((position.highest_price - position.entry_price) / position.entry_price) * 100.0
+            cur_gain_pct = ((current_ltp - position.entry_price) / position.entry_price) * 100.0
+        else:
+            gain_pct = 0.0
+            cur_gain_pct = 0.0
+
+        if self._cfg.hard_tp_pct > 0 and cur_gain_pct >= self._cfg.hard_tp_pct:
+            return "TAKE_PROFIT"
+
         if gain_pct >= self._cfg.trailing_trigger_pct:
             position.trailing_active = True
-            trailed_sl = round_to_tick(
-                position.highest_price * (1.0 - self._cfg.trailing_sl_offset_pct / 100.0)
+            breakeven_sl = round_to_tick(
+                position.entry_price * (1.0 + self._cfg.breakeven_buffer_pct / 100.0)
             )
+            k = (
+                self._cfg.chandelier_mult_tight
+                if gain_pct >= self._cfg.chandelier_tighten_pct
+                else self._cfg.chandelier_mult_base
+            )
+            chand_raw = chandelier_stop_long(
+                option_bars_1m,
+                lookback=self._cfg.chandelier_lookback,
+                atr_period=self._cfg.chandelier_atr_period,
+                atr_mult=k,
+                highest_price_override=position.highest_price,
+                since_ts=position.opened_at,
+            )
+            if chand_raw is not None:
+                trailed_sl = round_to_tick(max(breakeven_sl, chand_raw))
+            else:
+                pct_trail = position.highest_price * (1.0 - self._cfg.trailing_sl_offset_pct / 100.0)
+                trailed_sl = round_to_tick(max(breakeven_sl, pct_trail))
+
             if trailed_sl > position.stop_loss:
                 position.stop_loss = trailed_sl
 
         if current_ltp <= position.stop_loss:
             return "TRAILING_SL" if position.trailing_active else "STOP_LOSS"
 
-        if len(option_bars_1m) >= 10:
+        ema_mode = self._cfg.exit_ema10_mode.upper()
+        run_ema10 = (ema_mode == "ALWAYS") or (
+            ema_mode == "PRE_TRAILING" and not position.trailing_active
+        )
+        if run_ema10 and len(option_bars_1m) >= 10:
             opt_closes = [b.close for b in option_bars_1m]
             opt_ema10 = ema_series(opt_closes, 10)[-1]
             if opt_closes[-1] < opt_ema10:
                 return "OPT_1M_BELOW_EMA10"
 
         return None
+
+    def check_partial_tp(self, position: Position, current_ltp: float) -> Optional[int]:
+        """
+        Return partial sell quantity for multi-lot (>= 2 lots) TP1 profit booking,
+        leaving at least 1 runner lot to trail with Chandelier Trail.
+        """
+        if (
+            position.partial_profit_booked
+            or self._cfg.partial_tp_trigger_pct <= 0
+            or position.entry_price <= 0
+            or position.lot_size <= 0
+            or position.quantity < position.lot_size * 2
+        ):
+            return None
+        cur_gain_pct = ((current_ltp - position.entry_price) / position.entry_price) * 100.0
+        if cur_gain_pct < self._cfg.partial_tp_trigger_pct:
+            return None
+        half_lots = max(1, (position.quantity // position.lot_size) // 2)
+        sell_qty = min(position.quantity - position.lot_size, half_lots * position.lot_size)
+        return sell_qty if sell_qty > 0 else None
+
+    def evaluate_ob_position_management(
+        self,
+        position: Position,
+        ob_engine: VolumetricOrderBlockEngine,
+        ob_context: Dict[str, Any],
+        is_overnight_check: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Evaluate non-blocking Volumetric OB partial-booking, trailing-SL tightening,
+        and overnight-hold warnings after baseline stop-loss/exit checks have run.
+        """
+        advice = ob_engine.evaluate_exit_advice(
+            position, ob_context, is_overnight_check=is_overnight_check
+        )
+        if advice.get("tighten_trailing_sl") and position.highest_price > position.entry_price:
+            tighter_offset = max(2.0, self._cfg.trailing_sl_offset_pct * 0.5)
+            tightened_sl = round_to_tick(
+                position.highest_price * (1.0 - tighter_offset / 100.0)
+            )
+            if tightened_sl > position.stop_loss:
+                position.trailing_active = True
+                position.stop_loss = tightened_sl
+                advice["new_stop_loss"] = tightened_sl
+        return advice

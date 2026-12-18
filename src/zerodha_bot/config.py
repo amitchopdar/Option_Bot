@@ -111,6 +111,7 @@ class StrategyConfig:
     partial_tp_trigger_pct: float = 25.0
     hard_tp_pct: float = 0.0
     exit_ema10_mode: str = "OFF"  # OFF | PRE_TRAILING | ALWAYS
+    stage1_bias_mode: str = "DUAL"  # DUAL (arm/eval both CE & PE) | STRICT (Stage 1 single-side lock)
     ema_fast: int = 9
     ema_slow: int = 21
     rsi_period: int = 14
@@ -275,6 +276,8 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
 
     exit_ema10_raw = get_str("EXIT_EMA10_MODE", "OFF").strip().upper()
     exit_ema10_mode = exit_ema10_raw if exit_ema10_raw in {"OFF", "PRE_TRAILING", "ALWAYS"} else "OFF"
+    stage1_bias_raw = get_str("STAGE1_BIAS_MODE", "DUAL").strip().upper()
+    stage1_bias_mode = stage1_bias_raw if stage1_bias_raw in {"DUAL", "STRICT"} else "DUAL"
 
     sl_order_type = get_str("BROKER_SL_ORDER_TYPE", "SL").strip().upper()
     if sl_order_type not in {"SL", "SL-M"}:
@@ -309,6 +312,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         partial_tp_trigger_pct=get_float("PARTIAL_TP_TRIGGER_PCT", 25.0),
         hard_tp_pct=max(0.0, get_float("HARD_TP_PCT", 0.0)),
         exit_ema10_mode=exit_ema10_mode,
+        stage1_bias_mode=stage1_bias_mode,
         ema_fast=get_int("EMA_FAST", 9),
         ema_slow=get_int("EMA_SLOW", 21),
         rsi_period=get_int("RSI_PERIOD", 14),

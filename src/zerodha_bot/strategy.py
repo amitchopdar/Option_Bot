@@ -101,17 +101,8 @@ class OptionBuyingStrategy:
             fut_price, fast_ema, slow_ema, cur_rsi, fut_vwap, metrics
         )
 
-        if bull_score >= bear_score and bull_score >= self._cfg.min_confidence:
-            direction = SignalDirection.BULLISH_CE
-            opt_type = OptionType.CE
-            confidence = bull_score
-            stage1_reasons = bull_reasons
-        elif bear_score > bull_score and bear_score >= self._cfg.min_confidence:
-            direction = SignalDirection.BEARISH_PE
-            opt_type = OptionType.PE
-            confidence = bear_score
-            stage1_reasons = bear_reasons
-        else:
+        side_plans = self._select_side_plans(bull_score, bull_reasons, bear_score, bear_reasons)
+        if not side_plans:
             bull_txt = ",".join(bull_reasons) or "none"
             bear_txt = ",".join(bear_reasons) or "none"
             self.last_diagnostic = (
@@ -120,104 +111,128 @@ class OptionBuyingStrategy:
             )
             return None
 
-        ob_reason_tag = ""
-        if ob_engine is not None and ob_context is not None:
-            ob_allowed, adj_conf, ob_reason_tag, ob_decision = ob_engine.evaluate_entry_gate(
-                direction, ob_context, confidence
-            )
-            self.last_ob_decision = ob_decision
-            if not ob_allowed:
-                self.last_diagnostic = (
-                    f"Stage1={direction.value}({confidence:.2f}) | OB_GATE: {ob_reason_tag}"
-                )
-                return None
-            confidence = adj_conf
-
-        candidates = self._analyzer.select_candidate_contracts(
-            snapshot, spec, opt_type, self._cfg
-        )
-        if not candidates:
-            self.last_diagnostic = f"Stage1={direction.value}({confidence:.2f}) | NoLiquid{opt_type.value}"
-            return None
-
-        best: Optional[Tuple[OptionQuote, list[str], Dict[str, object]]] = None
         rejections: list[str] = []
+        for direction, opt_type, side_conf, stage1_reasons in side_plans:
+            ob_reason_tag = ""
+            ob_decision_for_side: Optional[Dict[str, Any]] = None
+            confidence = side_conf
+            if ob_engine is not None and ob_context is not None:
+                ob_allowed, adj_conf, ob_reason_tag, ob_decision_for_side = (
+                    ob_engine.evaluate_entry_gate(direction, ob_context, confidence)
+                )
+                self.last_ob_decision = ob_decision_for_side
+                if not ob_allowed:
+                    rejections.append(f"{direction.value}:OB({ob_reason_tag})")
+                    continue
+                confidence = adj_conf
 
-        for contract in candidates:
-            opt_bars = option_bars_by_token.get(contract.instrument_token, [])
-            f_opt_vol = (forming_opt_vol_by_token or {}).get(contract.instrument_token, 0)
-            live_px = (live_ltp_by_token or {}).get(contract.instrument_token)
-            ok, stage2_reasons, meta = self._confirm_option_1m_chart(
-                futures_bars_1m,
-                opt_bars,
-                forming_fut_vol=forming_fut_vol,
-                forming_opt_vol=f_opt_vol,
-                live_ltp=live_px,
+            candidates = self._analyzer.select_candidate_contracts(
+                snapshot, spec, opt_type, self._cfg
             )
-            if not ok:
-                rejections.append(f"{contract.tradingsymbol}:{meta.get('reason', 'Blocked')}")
+            if not candidates:
+                rejections.append(f"NoLiquid{opt_type.value}")
                 continue
-            # Strict ATM-first priority (candidates are ordered [ATM, 1-step ITM])
-            best = (contract, stage2_reasons, meta)
-            break
 
-        if best is None:
+            best: Optional[Tuple[OptionQuote, list[str], Dict[str, object]]] = None
+            for contract in candidates:
+                opt_bars = option_bars_by_token.get(contract.instrument_token, [])
+                f_opt_vol = (forming_opt_vol_by_token or {}).get(contract.instrument_token, 0)
+                live_px = (live_ltp_by_token or {}).get(contract.instrument_token)
+                ok, stage2_reasons, meta = self._confirm_option_1m_chart(
+                    futures_bars_1m,
+                    opt_bars,
+                    forming_fut_vol=forming_fut_vol,
+                    forming_opt_vol=f_opt_vol,
+                    live_ltp=live_px,
+                )
+                if not ok:
+                    rejections.append(f"{contract.tradingsymbol}:{meta.get('reason', 'Blocked')}")
+                    continue
+                best = (contract, stage2_reasons, meta)
+                break
+
+            if best is None:
+                continue
+
+            contract, stage2_reasons, meta = best
+            entry = contract.ask if contract.ask > 0 else contract.ltp
+            stop_loss = round_to_tick(max(0.5, entry * (1.0 - self._cfg.stop_loss_pct / 100.0)))
+            trail_trigger = round_to_tick(entry * (1.0 + self._cfg.trailing_trigger_pct / 100.0))
+
+            all_reasons = list(stage1_reasons) + stage2_reasons
+            if ob_reason_tag:
+                all_reasons.append(ob_reason_tag)
             self.last_diagnostic = (
-                f"Stage1={direction.value}({confidence:.2f}) | Stage2: {', '.join(rejections)}"
+                f"SIGNAL={contract.tradingsymbol} Stage1={confidence:.2f} | {'; '.join(all_reasons)}"
             )
-            return None
+            meta.update(
+                {
+                    "spot": snapshot.spot_price,
+                    "futures": fut_price,
+                    "fut_ema_fast": round(fast_ema, 2),
+                    "fut_ema_slow": round(slow_ema, 2),
+                    "fut_rsi": cur_rsi,
+                    "fut_vwap": fut_vwap,
+                    "pcr_oi": metrics.pcr_oi,
+                    "max_pain": metrics.max_pain_strike,
+                }
+            )
+            if ob_decision_for_side is not None:
+                meta["ob_decision"] = ob_decision_for_side
+                self.last_ob_decision = ob_decision_for_side
+            if ob_context is not None:
+                meta["ob_context"] = {
+                    "dist_to_supply_pts": ob_context.get("dist_to_supply_pts"),
+                    "dist_to_demand_pts": ob_context.get("dist_to_demand_pts"),
+                    "inside_supply_zone": ob_context.get("inside_supply_zone"),
+                    "inside_demand_zone": ob_context.get("inside_demand_zone"),
+                    "supply_vol_ratio": ob_context.get("supply_vol_ratio"),
+                    "demand_vol_ratio": ob_context.get("demand_vol_ratio"),
+                    "futures_symbol": ob_context.get("futures_symbol"),
+                    "latest_basis": ob_context.get("latest_basis"),
+                    "data_stale": ob_context.get("data_stale"),
+                }
 
-        contract, stage2_reasons, meta = best
-        entry = contract.ask if contract.ask > 0 else contract.ltp
-        stop_loss = round_to_tick(max(0.5, entry * (1.0 - self._cfg.stop_loss_pct / 100.0)))
-        trail_trigger = round_to_tick(entry * (1.0 + self._cfg.trailing_trigger_pct / 100.0))
+            return TradeSignal(
+                underlying=spec.symbol,
+                direction=direction,
+                option_type=opt_type,
+                contract=contract,
+                entry_price=round(entry, 2),
+                stop_loss=stop_loss,
+                target=trail_trigger,
+                confidence=round(confidence, 3),
+                reason="; ".join(all_reasons),
+                timestamp=datetime.now(),
+                metadata=meta,
+            )
 
-        all_reasons = stage1_reasons + stage2_reasons
-        if ob_reason_tag:
-            all_reasons.append(ob_reason_tag)
-        self.last_diagnostic = (
-            f"SIGNAL={contract.tradingsymbol} Stage1={confidence:.2f} | {'; '.join(all_reasons)}"
+        prefix = (
+            f"DualStage2(Bull={bull_score:.2f},Bear={bear_score:.2f})"
+            if self._cfg.stage1_bias_mode.upper() == "DUAL"
+            else f"Stage1={side_plans[0][0].value}({side_plans[0][2]:.2f})"
         )
-        meta.update(
-            {
-                "spot": snapshot.spot_price,
-                "futures": fut_price,
-                "fut_ema_fast": round(fast_ema, 2),
-                "fut_ema_slow": round(slow_ema, 2),
-                "fut_rsi": cur_rsi,
-                "fut_vwap": fut_vwap,
-                "pcr_oi": metrics.pcr_oi,
-                "max_pain": metrics.max_pain_strike,
-            }
-        )
-        if self.last_ob_decision is not None:
-            meta["ob_decision"] = self.last_ob_decision
-        if ob_context is not None:
-            meta["ob_context"] = {
-                "dist_to_supply_pts": ob_context.get("dist_to_supply_pts"),
-                "dist_to_demand_pts": ob_context.get("dist_to_demand_pts"),
-                "inside_supply_zone": ob_context.get("inside_supply_zone"),
-                "inside_demand_zone": ob_context.get("inside_demand_zone"),
-                "supply_vol_ratio": ob_context.get("supply_vol_ratio"),
-                "demand_vol_ratio": ob_context.get("demand_vol_ratio"),
-                "futures_symbol": ob_context.get("futures_symbol"),
-                "latest_basis": ob_context.get("latest_basis"),
-                "data_stale": ob_context.get("data_stale"),
-            }
+        self.last_diagnostic = f"{prefix} | Stage2: {', '.join(rejections)}"
+        return None
 
-        return TradeSignal(
-            underlying=spec.symbol,
-            direction=direction,
-            option_type=opt_type,
-            contract=contract,
-            entry_price=round(entry, 2),
-            stop_loss=stop_loss,
-            target=trail_trigger,
-            confidence=round(confidence, 3),
-            reason="; ".join(all_reasons),
-            timestamp=datetime.now(),
-            metadata=meta,
-        )
+    def _select_side_plans(
+        self,
+        bull_score: float,
+        bull_reasons: list[str],
+        bear_score: float,
+        bear_reasons: list[str],
+    ) -> list[Tuple[SignalDirection, OptionType, float, list[str]]]:
+        """Return ordered `(direction, option_type, confidence, reasons)` list to evaluate."""
+        if self._cfg.stage1_bias_mode.upper() == "DUAL":
+            ce = (SignalDirection.BULLISH_CE, OptionType.CE, bull_score, bull_reasons)
+            pe = (SignalDirection.BEARISH_PE, OptionType.PE, bear_score, bear_reasons)
+            return [ce, pe] if bull_score >= bear_score else [pe, ce]
+
+        if bull_score >= bear_score and bull_score >= self._cfg.min_confidence:
+            return [(SignalDirection.BULLISH_CE, OptionType.CE, bull_score, bull_reasons)]
+        if bear_score > bull_score and bear_score >= self._cfg.min_confidence:
+            return [(SignalDirection.BEARISH_PE, OptionType.PE, bear_score, bear_reasons)]
+        return []
 
     def _confirm_option_1m_chart(
         self,
@@ -350,121 +365,116 @@ class OptionBuyingStrategy:
             fut_price, fast_ema, slow_ema, cur_rsi, fut_vwap, metrics
         )
 
-        if bull_score >= bear_score and bull_score >= self._cfg.min_confidence:
-            direction = SignalDirection.BULLISH_CE
-            opt_type = OptionType.CE
-            confidence = bull_score
-            stage1_reasons = bull_reasons
-        elif bear_score > bull_score and bear_score >= self._cfg.min_confidence:
-            direction = SignalDirection.BEARISH_PE
-            opt_type = OptionType.PE
-            confidence = bear_score
-            stage1_reasons = bear_reasons
-        else:
-            return []
-
-        ob_reason_tag = ""
-        if ob_engine is not None and ob_context is not None:
-            ob_allowed, adj_conf, ob_reason_tag, ob_decision = ob_engine.evaluate_entry_gate(
-                direction, ob_context, confidence
-            )
-            self.last_ob_decision = ob_decision
-            if not ob_allowed:
-                return []
-            confidence = adj_conf
-
-        candidates = self._analyzer.select_candidate_contracts(
-            snapshot, spec, opt_type, self._cfg
-        )
-        if not candidates:
+        side_plans = self._select_side_plans(bull_score, bull_reasons, bear_score, bear_reasons)
+        if not side_plans:
             return []
 
         fut_token = snapshot.futures.instrument_token if snapshot.futures is not None else 0
         last_fut_vol = futures_bars_1m[-1].volume
-        base_reasons = list(stage1_reasons)
-        if ob_reason_tag:
-            base_reasons.append(ob_reason_tag)
-
         armed: list[ArmedTrigger] = []
         min_opt_bars = max(200, self._cfg.ma_below_lookback_bars)
-        for priority, contract in enumerate(candidates):
-            opt_bars = option_bars_by_token.get(contract.instrument_token, [])
-            if len(opt_bars) < min_opt_bars:
-                continue
-            opt_avg_vol = volume_sma(opt_bars, self._cfg.volume_avg_period)
-            opt_vwap = session_vwap(opt_bars)
-            if not opt_avg_vol or opt_avg_vol <= 0 or opt_vwap is None:
-                continue
 
-            opt_closes = [b.close for b in opt_bars]
-            opt_lows = [b.low for b in opt_bars]
-            opt_ema10 = ema_series(opt_closes, 10)
-            opt_dema20 = dema_series(opt_closes, 20)
-            opt_ema50 = ema_series(opt_closes, 50)
-            opt_ema200 = ema_series(opt_closes, 200)
-
-            base_ok, base_reason = check_15m_below_mas(
-                opt_closes,
-                opt_ema10,
-                opt_dema20,
-                opt_ema50,
-                opt_ema200,
-                end_exclusive=len(opt_closes),
-                lookback_bars=self._cfg.ma_below_lookback_bars,
-                min_below_bars=self._cfg.ma_below_min_bars,
-                min_mas_below=self._cfg.ma_below_min_count,
-                lows=opt_lows,
-            )
-            if not base_ok:
-                continue
-
-            top_ma, top_ma_label = top_most_ma_value(
-                opt_ema10[-1], opt_dema20[-1], opt_ema50[-1], opt_ema200[-1]
-            )
-            meta: Dict[str, Any] = {
-                "spot": snapshot.spot_price,
-                "futures": fut_price,
-                "fut_ema_fast": round(fast_ema, 2),
-                "fut_ema_slow": round(slow_ema, 2),
-                "fut_rsi": cur_rsi,
-                "fut_vwap": fut_vwap,
-                "pcr_oi": metrics.pcr_oi,
-                "max_pain": metrics.max_pain_strike,
-                "opt_vwap": opt_vwap,
-                "opt_ema10": round(opt_ema10[-1], 2),
-                "opt_dema20": round(opt_dema20[-1], 2),
-                "opt_ema50": round(opt_ema50[-1], 2),
-                "opt_ema200": round(opt_ema200[-1], 2),
-                "top_ma_label": top_ma_label,
-                "top_ma_value": round(top_ma, 2),
-                "base_15m": base_reason,
-                "prefer_marketable_limit": True,
-                "trigger_source": "WS_ARMED_TRIGGER",
-            }
-            if self.last_ob_decision is not None:
-                meta["ob_decision"] = self.last_ob_decision
-
-            armed.append(
-                ArmedTrigger(
-                    underlying=spec.symbol,
-                    direction=direction,
-                    option_type=opt_type,
-                    contract=contract,
-                    priority=priority,
-                    trigger_price=round(top_ma, 2),
-                    top_ma_label=top_ma_label,
-                    opt_vwap=opt_vwap,
-                    opt_vol_avg=opt_avg_vol,
-                    last_closed_opt_vol=opt_bars[-1].volume,
-                    fut_token=fut_token,
-                    fut_vol_avg=fut_avg_vol,
-                    last_closed_fut_vol=last_fut_vol,
-                    confidence=round(confidence, 3),
-                    reasons=tuple(base_reasons + [base_reason, f"CrossTopMA={top_ma_label}({top_ma:.2f})"]),
-                    metadata=meta,
-                    armed_at=now or datetime.now(),
+        for direction, opt_type, side_conf, stage1_reasons in side_plans:
+            ob_reason_tag = ""
+            ob_decision_for_side: Optional[Dict[str, Any]] = None
+            confidence = side_conf
+            if ob_engine is not None and ob_context is not None:
+                ob_allowed, adj_conf, ob_reason_tag, ob_decision_for_side = (
+                    ob_engine.evaluate_entry_gate(direction, ob_context, confidence)
                 )
+                self.last_ob_decision = ob_decision_for_side
+                if not ob_allowed:
+                    continue
+                confidence = adj_conf
+
+            candidates = self._analyzer.select_candidate_contracts(
+                snapshot, spec, opt_type, self._cfg
             )
+            if not candidates:
+                continue
+
+            base_reasons = list(stage1_reasons)
+            if ob_reason_tag:
+                base_reasons.append(ob_reason_tag)
+
+            for priority, contract in enumerate(candidates):
+                opt_bars = option_bars_by_token.get(contract.instrument_token, [])
+                if len(opt_bars) < min_opt_bars:
+                    continue
+                opt_avg_vol = volume_sma(opt_bars, self._cfg.volume_avg_period)
+                opt_vwap = session_vwap(opt_bars)
+                if not opt_avg_vol or opt_avg_vol <= 0 or opt_vwap is None:
+                    continue
+
+                opt_closes = [b.close for b in opt_bars]
+                opt_lows = [b.low for b in opt_bars]
+                opt_ema10 = ema_series(opt_closes, 10)
+                opt_dema20 = dema_series(opt_closes, 20)
+                opt_ema50 = ema_series(opt_closes, 50)
+                opt_ema200 = ema_series(opt_closes, 200)
+
+                base_ok, base_reason = check_15m_below_mas(
+                    opt_closes,
+                    opt_ema10,
+                    opt_dema20,
+                    opt_ema50,
+                    opt_ema200,
+                    end_exclusive=len(opt_closes),
+                    lookback_bars=self._cfg.ma_below_lookback_bars,
+                    min_below_bars=self._cfg.ma_below_min_bars,
+                    min_mas_below=self._cfg.ma_below_min_count,
+                    lows=opt_lows,
+                )
+                if not base_ok:
+                    continue
+
+                top_ma, top_ma_label = top_most_ma_value(
+                    opt_ema10[-1], opt_dema20[-1], opt_ema50[-1], opt_ema200[-1]
+                )
+                meta: Dict[str, Any] = {
+                    "spot": snapshot.spot_price,
+                    "futures": fut_price,
+                    "fut_ema_fast": round(fast_ema, 2),
+                    "fut_ema_slow": round(slow_ema, 2),
+                    "fut_rsi": cur_rsi,
+                    "fut_vwap": fut_vwap,
+                    "pcr_oi": metrics.pcr_oi,
+                    "max_pain": metrics.max_pain_strike,
+                    "opt_vwap": opt_vwap,
+                    "opt_ema10": round(opt_ema10[-1], 2),
+                    "opt_dema20": round(opt_dema20[-1], 2),
+                    "opt_ema50": round(opt_ema50[-1], 2),
+                    "opt_ema200": round(opt_ema200[-1], 2),
+                    "top_ma_label": top_ma_label,
+                    "top_ma_value": round(top_ma, 2),
+                    "base_15m": base_reason,
+                    "prefer_marketable_limit": True,
+                    "trigger_source": "WS_ARMED_TRIGGER",
+                }
+                if ob_decision_for_side is not None:
+                    meta["ob_decision"] = ob_decision_for_side
+
+                armed.append(
+                    ArmedTrigger(
+                        underlying=spec.symbol,
+                        direction=direction,
+                        option_type=opt_type,
+                        contract=contract,
+                        priority=priority,
+                        trigger_price=round(top_ma, 2),
+                        top_ma_label=top_ma_label,
+                        opt_vwap=opt_vwap,
+                        opt_vol_avg=opt_avg_vol,
+                        last_closed_opt_vol=opt_bars[-1].volume,
+                        fut_token=fut_token,
+                        fut_vol_avg=fut_avg_vol,
+                        last_closed_fut_vol=last_fut_vol,
+                        confidence=round(confidence, 3),
+                        reasons=tuple(base_reasons + [base_reason, f"CrossTopMA={top_ma_label}({top_ma:.2f})"]),
+                        metadata=meta,
+                        armed_at=now or datetime.now(),
+                    )
+                )
         return armed
 
     def build_signal_from_armed_trigger(

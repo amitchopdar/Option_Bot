@@ -514,6 +514,7 @@ def test_tuned_defaults_and_strategy_diagnostic_messages() -> None:
     assert cfg.min_confidence == 0.55
     assert cfg.option_volume_surge_multiplier == 1.2
     assert cfg.crossover_lookback_bars == 6
+    assert cfg.stage1_bias_mode == "DUAL"
 
     strat = OptionBuyingStrategy(StrategyConfig(rsi_bull_max=100.0, pcr_bull_min=1.0))
     spec = DEFAULT_UNDERLYINGS["NIFTY"]
@@ -522,12 +523,13 @@ def test_tuned_defaults_and_strategy_diagnostic_messages() -> None:
     assert strat.evaluate(spec, _make_bars_from_closes([24000.0] * 5), _bull_snapshot(), {}) is None
     assert "FutBars=" in strat.last_diagnostic
 
-    # Mixed Stage 1 (score below 0.55)
+    # Mixed Stage 1 (score below 0.55) in STRICT mode
+    strat_strict = OptionBuyingStrategy(StrategyConfig(rsi_bull_max=100.0, pcr_bull_min=1.0, stage1_bias_mode="STRICT"))
     flat_fut = _make_bars_from_closes([24350.0] * 30)
     mixed_snap = _bull_snapshot(spot=24360.0, fut=24340.0, atm=24350.0)
-    assert strat.evaluate(spec, flat_fut, mixed_snap, {}) is None
-    assert strat.last_diagnostic.startswith("Stage1:")
-    assert "< 0.55" in strat.last_diagnostic
+    assert strat_strict.evaluate(spec, flat_fut, mixed_snap, {}) is None
+    assert strat_strict.last_diagnostic.startswith("Stage1:")
+    assert "< 0.55" in strat_strict.last_diagnostic
 
     # Strong Stage 1 + Stage 2 OptVol below 1.2x -> logs exact OptVol failure
     fut_closes = [24200.0 + i * 2.5 for i in range(40)]
@@ -538,3 +540,66 @@ def test_tuned_defaults_and_strategy_diagnostic_messages() -> None:
     assert strat.evaluate(spec, fut_bars, bull_snap, {101: low_vol_bars}) is None
     assert "Stage2:" in strat.last_diagnostic
     assert "OptVol(" in strat.last_diagnostic
+
+
+def test_dual_side_stage2_allows_ce_even_when_pcr_bearish() -> None:
+    """In default DUAL mode, CE triggers & entries fire even if lagging Stage 1 favors BEARISH_PE."""
+    spec = DEFAULT_UNDERLYINGS["NIFTY"]
+    strat = OptionBuyingStrategy(StrategyConfig())  # stage1_bias_mode="DUAL"
+
+    # Downtrending futures so Stage 1 scores BEARISH_PE > BULLISH_CE (PCR=0.80, Fut < VWAP)
+    fut_closes = [24450.0 - i * 2.0 for i in range(40)]
+    fut_bars = _make_bars_from_closes(fut_closes, volumes=[10_000] * 39 + [12_000])
+    snap = _bull_snapshot(spot=24350.0, fut=fut_closes[-1], atm=24350.0)
+    # Make Put OI < Call OI so PCR < 0.85 (strongly bearish Stage 1)
+    snap.puts[24350.0] = OptionQuote(
+        tradingsymbol="NIFTY26DEC24350PE",
+        instrument_token=201,
+        exchange="NFO",
+        underlying="NIFTY",
+        expiry=date(2026, 12, 3),
+        strike=24350.0,
+        option_type=OptionType.PE,
+        lot_size=75,
+        ltp=120.0,
+        bid=119.5,
+        ask=120.5,
+        oi=300_000,
+        oi_change=-20_000,
+        volume=80_000,
+    )
+    snap.calls[24350.0] = OptionQuote(
+        tradingsymbol="NIFTY26DEC24350CE",
+        instrument_token=101,
+        exchange="NFO",
+        underlying="NIFTY",
+        expiry=date(2026, 12, 3),
+        strike=24350.0,
+        option_type=OptionType.CE,
+        lot_size=75,
+        ltp=140.0,
+        bid=139.5,
+        ask=140.5,
+        oi=900_000,
+        oi_change=150_000,
+        volume=80_000,
+    )
+
+    base_15 = [99.0 - i * 0.4 for i in range(15)]
+    ce_breakout = _make_bars_from_closes(
+        [102.0] * 185 + base_15 + [106.0],
+        volumes=[5_000] * 200 + [10_000],
+    )
+    pe_flat = _make_bars_from_closes([100.0] * 201, volumes=[5_000] * 201)
+
+    # CE crosses top-most MA and gets taken even though Stage 1 was BEARISH_PE!
+    sig = strat.evaluate(spec, fut_bars, snap, {101: ce_breakout, 201: pe_flat})
+    assert sig is not None
+    assert sig.option_type == OptionType.CE
+    assert sig.direction == SignalDirection.BULLISH_CE
+
+    # prepare_armed_triggers arms BOTH CE and PE simultaneously when neither has broken out yet
+    armed_bars = _make_bars_from_closes([102.0] * 185 + base_15, volumes=[5_000] * 200)
+    armed = strat.prepare_armed_triggers(spec, fut_bars, snap, {101: armed_bars, 201: armed_bars})
+    armed_types = {t.option_type for t in armed}
+    assert armed_types == {OptionType.CE, OptionType.PE}

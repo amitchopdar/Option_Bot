@@ -3,7 +3,7 @@
 from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional
 
-from zerodha_bot.config import BotConfig, DEFAULT_UNDERLYINGS, RiskConfig, load_config
+from zerodha_bot.config import BotConfig, DEFAULT_UNDERLYINGS, RiskConfig, StrategyConfig, load_config
 from zerodha_bot.execution import ExecutionEngine, estimate_zerodha_option_charges
 from zerodha_bot.kite_adapter import BrokerClient, SimulatedMarketFeed
 from zerodha_bot.models import (
@@ -213,6 +213,7 @@ def test_live_execution_marketable_limit_resting_sl_and_reconcile() -> None:
         use_marketable_limit=True,
         limit_slippage_buffer_pct=0.5,
         enable_broker_sl_order=True,
+        strategy=StrategyConfig(stop_loss_pct=20.0),
     )
     broker = _MockLiveBroker()
     engine = ExecutionEngine(cfg, broker)

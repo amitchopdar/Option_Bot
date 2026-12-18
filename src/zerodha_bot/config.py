@@ -99,7 +99,7 @@ class StrategyConfig:
     max_bid_ask_spread_pct: float = 2.5
     min_option_premium: float = 20.0
     max_option_premium: float = 400.0
-    stop_loss_pct: float = 20.0
+    stop_loss_pct: float = 12.0
     trailing_trigger_pct: float = 15.0
     trailing_sl_offset_pct: float = 10.0
     breakeven_buffer_pct: float = 2.0
@@ -300,7 +300,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         max_bid_ask_spread_pct=get_float("MAX_BID_ASK_SPREAD_PCT", 2.5),
         min_option_premium=get_float("MIN_OPTION_PREMIUM", 20.0),
         max_option_premium=get_float("MAX_OPTION_PREMIUM", 400.0),
-        stop_loss_pct=get_float("STOP_LOSS_PCT", 20.0),
+        stop_loss_pct=get_float("STOP_LOSS_PCT", 12.0),
         trailing_trigger_pct=get_float("TRAILING_TRIGGER_PCT", 15.0),
         trailing_sl_offset_pct=get_float("TRAILING_SL_OFFSET_PCT", 10.0),
         breakeven_buffer_pct=get_float("BREAKEVEN_BUFFER_PCT", 2.0),

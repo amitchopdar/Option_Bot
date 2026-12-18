@@ -594,9 +594,9 @@ class OptionBuyingStrategy:
         option_bars_1m: Sequence[Bar1m],
     ) -> Optional[str]:
         """
-        Manage Initial SL (-20%), Breakeven lock (+15%), Chandelier Trail
-        (Highest_High - k * ATR(14), tightening above +30%), optional Hard TP,
-        and configurable EMA(10) exit mode (OFF by default).
+        Manage HWM-trailed Initial SL (-12% from entry & high-water mark up to +15%),
+        Breakeven lock (+15%), Chandelier Trail (Highest_High - k * ATR(14), tightening
+        above +30%), optional Hard TP, and configurable EMA(10) exit mode.
         """
         position.current_price = current_ltp
         if current_ltp > position.highest_price:
@@ -612,6 +612,14 @@ class OptionBuyingStrategy:
         if self._cfg.hard_tp_pct > 0 and cur_gain_pct >= self._cfg.hard_tp_pct:
             return "TAKE_PROFIT"
 
+        # Phase 1 (0% to < +15%): High-Water-Mark trailing from entry using stop_loss_pct
+        hwm_sl = round_to_tick(
+            max(0.5, position.highest_price * (1.0 - self._cfg.stop_loss_pct / 100.0))
+        )
+        if hwm_sl > position.stop_loss:
+            position.stop_loss = hwm_sl
+
+        # Phase 2 (>= +15%): Breakeven lock + Chandelier Trail
         if gain_pct >= self._cfg.trailing_trigger_pct:
             position.trailing_active = True
             breakeven_sl = round_to_tick(

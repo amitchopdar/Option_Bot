@@ -392,7 +392,8 @@ def test_precalculated_armed_triggers_and_instant_ws_execution(tmp_path: Path) -
 
 
 def test_trailing_sl_10_pct_post_15_pct_and_ema10_close_exit() -> None:
-    cfg = StrategyConfig(stop_loss_pct=20.0, trailing_trigger_pct=15.0, trailing_sl_offset_pct=10.0)
+    cfg = StrategyConfig()  # default: stop_loss_pct=12.0, trailing_trigger_pct=15.0
+    assert cfg.stop_loss_pct == 12.0
     strat = OptionBuyingStrategy(cfg)
 
     pos = Position(
@@ -408,19 +409,23 @@ def test_trailing_sl_10_pct_post_15_pct_and_ema10_close_exit() -> None:
         initial_quantity=225,
         entry_price=100.0,
         current_price=100.0,
-        stop_loss=80.0,
+        stop_loss=88.0,  # -12% initial SL
         target=115.0,
         highest_price=100.0,
         trailing_active=False,
         opened_at=datetime.now(),
         entry_order_id="ORD-3",
     )
-    # Before +15% (+12%) -> SL stays 80.0, no exit
+    # Phase 1 (0% to < +15%): At +12% (112.0), SL trails HWM = 112 * 0.88 = 98.55 (ratcheted up from 88.0!)
     assert strat.check_exit(pos, 112.0, []) is None
     assert pos.trailing_active is False
-    assert pos.stop_loss == 80.0
+    assert pos.stop_loss == 98.55
 
-    # At +15% (115.0) -> 10% trailing activates: SL = 115 * 0.90 = 103.50 (no partial exit!)
+    # If price dips slightly to 108.0 (< HWM 112.0), SL stays ratcheted at 98.55 (never moves down)
+    assert strat.check_exit(pos, 108.0, []) is None
+    assert pos.stop_loss == 98.55
+
+    # Phase 2: At +15% (115.0) -> Breakeven + trailing activates: SL = max(102.0, 115 * 0.90 = 103.50)
     assert strat.check_exit(pos, 115.0, []) is None
     assert pos.trailing_active is True
     assert pos.stop_loss == 103.5

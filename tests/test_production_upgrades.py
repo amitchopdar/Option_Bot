@@ -142,7 +142,7 @@ def test_entry_fill_polling_and_sl_limit_buffer() -> None:
         broker_sl_limit_buffer_pct=2.0,
         entry_fill_timeout_seconds=0.5,
         entry_fill_poll_interval_seconds=0.05,
-        strategy=StrategyConfig(stop_loss_pct=20.0),
+        strategy=StrategyConfig(stop_loss_pct=20.0, max_stop_loss_pts=0.0),
     )
     broker = _PollFillBroker(fill_on_poll=2)
     engine = ExecutionEngine(cfg, broker)  # type: ignore[arg-type]

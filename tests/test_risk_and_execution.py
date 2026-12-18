@@ -178,6 +178,10 @@ def test_risk_sizing_freeze_slices_cooldown_and_kill_switch() -> None:
     assert dec_low.allowed is False
     assert "margin" in dec_low.reason.lower()
 
+    risk.record_exit(120.0, "BREAKEVEN_SL", now)
+    dec_be = risk.evaluate_entry(sig, spec, [], available_margin=100_000.0, now=now + timedelta(seconds=10))
+    assert dec_be.allowed is True  # No 5-min cooldown on breakeven/profitable exit!
+
     risk.record_exit(-1500.0, "STOP_LOSS", now)
     dec_cool = risk.evaluate_entry(sig, spec, [], available_margin=100_000.0, now=now + timedelta(seconds=60))
     assert dec_cool.allowed is False
@@ -213,7 +217,7 @@ def test_live_execution_marketable_limit_resting_sl_and_reconcile() -> None:
         use_marketable_limit=True,
         limit_slippage_buffer_pct=0.5,
         enable_broker_sl_order=True,
-        strategy=StrategyConfig(stop_loss_pct=20.0),
+        strategy=StrategyConfig(stop_loss_pct=20.0, max_stop_loss_pts=0.0),
     )
     broker = _MockLiveBroker()
     engine = ExecutionEngine(cfg, broker)

@@ -392,8 +392,12 @@ def test_precalculated_armed_triggers_and_instant_ws_execution(tmp_path: Path) -
 
 
 def test_trailing_sl_10_pct_post_15_pct_and_ema10_close_exit() -> None:
-    cfg = StrategyConfig()  # default: stop_loss_pct=12.0, trailing_trigger_pct=15.0
+    from zerodha_bot.execution import estimate_zerodha_option_charges
+
+    cfg = StrategyConfig()  # stop_loss_pct=12.0, max_sl=20, BE at min(4%,8pt), trail at min(12%,15pt)
     assert cfg.stop_loss_pct == 12.0
+    assert cfg.breakeven_trigger_pct == 4.0
+    assert cfg.trailing_trigger_pct == 12.0
     strat = OptionBuyingStrategy(cfg)
 
     pos = Position(
@@ -404,39 +408,71 @@ def test_trailing_sl_10_pct_post_15_pct_and_ema10_close_exit() -> None:
         expiry=date(2026, 12, 3),
         strike=24350.0,
         option_type=OptionType.CE,
-        quantity=225,
-        lot_size=75,
-        initial_quantity=225,
-        entry_price=100.0,
-        current_price=100.0,
-        stop_loss=88.0,  # -12% initial SL
-        target=115.0,
-        highest_price=100.0,
+        quantity=65,
+        lot_size=65,
+        initial_quantity=65,
+        entry_price=150.0,
+        current_price=150.0,
+        stop_loss=132.0,  # -12% initial SL
+        target=165.0,
+        highest_price=150.0,
         trailing_active=False,
         opened_at=datetime.now(),
         entry_order_id="ORD-3",
     )
-    # Phase 1 (0% to < +15%): At +12% (112.0), SL trails HWM = 112 * 0.88 = 98.55 (ratcheted up from 88.0!)
-    assert strat.check_exit(pos, 112.0, []) is None
+    # Phase 1 (< +4%): At +2% (153.0), SL trails HWM = 153 * 0.88 = 134.65
+    assert strat.check_exit(pos, 153.0, []) is None
     assert pos.trailing_active is False
-    assert pos.stop_loss == 98.55
+    assert pos.stop_loss == 134.65
 
-    # If price dips slightly to 108.0 (< HWM 112.0), SL stays ratcheted at 98.55 (never moves down)
-    assert strat.check_exit(pos, 108.0, []) is None
-    assert pos.stop_loss == 98.55
+    # Phase 2 (+4% = +6 pts -> 156.0): Locks brokerage-recovered breakeven (150 + charges/unit + 1.0 = ~152.00)
+    assert strat.check_exit(pos, 156.0, []) is None
+    assert pos.trailing_active is False  # Cushion held until +12% / +15 pts
+    assert pos.stop_loss > 151.5
+    net_at_be = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(
+        pos.entry_price, pos.stop_loss, pos.quantity
+    )
+    assert net_at_be > 0.0  # Brokerage + slippage buffer fully recovered!
 
-    # Phase 2: At +15% (115.0) -> Breakeven + trailing activates: SL = max(102.0, 115 * 0.90 = 103.50)
-    assert strat.check_exit(pos, 115.0, []) is None
+    # Normal dip to 153.5 survives inside the breakeven cushion!
+    assert strat.check_exit(pos, 153.5, []) is None
+
+    # Phase 3 (+12% capped at 15 pts -> 165.0): Trailing activates!
+    assert strat.check_exit(pos, 165.0, []) is None
     assert pos.trailing_active is True
-    assert pos.stop_loss == 103.5
-    assert pos.quantity == 225
 
-    # Price rallies to 140.0 -> SL trails to 140 * 0.90 = 126.0
-    assert strat.check_exit(pos, 140.0, []) is None
-    assert pos.stop_loss == 126.0
+    # Price rallies to 190.0 -> SL trails to max(be_sl, 190 * 0.90 = 171.0)
+    assert strat.check_exit(pos, 190.0, []) is None
+    assert pos.stop_loss == 171.0
 
-    # Pullback to 125.5 -> TRAILING_SL exits full position
-    assert strat.check_exit(pos, 125.5, []) == "TRAILING_SL"
+    # Pullback to 170.5 -> TRAILING_SL exits full position
+    assert strat.check_exit(pos, 170.5, []) == "TRAILING_SL"
+
+    # Expensive ₹300 option checks min(%, pts) caps: BE triggers at +8 pts (308), Chandelier at +15 pts (315)
+    pos_300 = Position(
+        position_id="POS-300",
+        underlying="NIFTY",
+        tradingsymbol="NIFTY26DEC24200CE",
+        exchange="NFO",
+        expiry=date(2026, 12, 3),
+        strike=24200.0,
+        option_type=OptionType.CE,
+        quantity=65,
+        lot_size=65,
+        initial_quantity=65,
+        entry_price=300.0,
+        current_price=300.0,
+        stop_loss=280.0,  # capped at 20 pts, not 36 pts!
+        target=315.0,
+        highest_price=300.0,
+        trailing_active=False,
+        opened_at=datetime.now(),
+        entry_order_id="ORD-300",
+    )
+    assert strat.check_exit(pos_300, 308.0, []) is None  # +8 pts triggers BE (< 4% = 12 pts)
+    assert pos_300.stop_loss > 301.5 and pos_300.stop_loss < 303.5
+    assert strat.check_exit(pos_300, 315.0, []) is None  # +15 pts triggers Chandelier (< 12% = 36 pts)
+    assert pos_300.trailing_active is True
 
     # Separate check: EXIT_EMA10_MODE defaults to OFF (does NOT exit on 1m close < EMA10)
     pos_ema = Position(

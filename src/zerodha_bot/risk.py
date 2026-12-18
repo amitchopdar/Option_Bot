@@ -61,7 +61,7 @@ class RiskManager:
     def record_exit(self, realized_pnl: float, exit_reason: str, now: datetime) -> None:
         self.reset_if_new_day(now)
         self._realized_pnl_today += realized_pnl
-        if exit_reason in {"STOP_LOSS", "TRAILING_SL", "BROKER_SL_HIT"}:
+        if exit_reason in {"STOP_LOSS", "TRAILING_SL", "BREAKEVEN_SL", "BROKER_SL_HIT"} and realized_pnl < 0:
             self._last_sl_time = now
 
     def total_daily_pnl(self, open_positions: List[Position]) -> float:

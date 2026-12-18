@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 from .config import StrategyConfig, UnderlyingSpec
+from .execution import brokerage_breakeven_price, capped_pct_points
 from .indicators import (
     chandelier_stop_long,
     check_15m_below_mas,
@@ -156,8 +157,12 @@ class OptionBuyingStrategy:
 
             contract, stage2_reasons, meta = best
             entry = contract.ask if contract.ask > 0 else contract.ltp
-            stop_loss = round_to_tick(max(0.5, entry * (1.0 - self._cfg.stop_loss_pct / 100.0)))
-            trail_trigger = round_to_tick(entry * (1.0 + self._cfg.trailing_trigger_pct / 100.0))
+            sl_dist = capped_pct_points(entry, self._cfg.stop_loss_pct, self._cfg.max_stop_loss_pts)
+            trig_dist = capped_pct_points(
+                entry, self._cfg.trailing_trigger_pct, self._cfg.trailing_max_trigger_pts
+            )
+            stop_loss = round_to_tick(max(0.5, entry - sl_dist))
+            trail_trigger = round_to_tick(entry + trig_dist)
 
             all_reasons = list(stage1_reasons) + stage2_reasons
             if ob_reason_tag:
@@ -486,8 +491,14 @@ class OptionBuyingStrategy:
         now: Optional[datetime] = None,
     ) -> TradeSignal:
         """Convert a fired ArmedTrigger into an actionable TradeSignal."""
-        stop_loss = round_to_tick(max(0.5, entry_price * (1.0 - self._cfg.stop_loss_pct / 100.0)))
-        trail_trigger = round_to_tick(entry_price * (1.0 + self._cfg.trailing_trigger_pct / 100.0))
+        sl_dist = capped_pct_points(
+            entry_price, self._cfg.stop_loss_pct, self._cfg.max_stop_loss_pts
+        )
+        trig_dist = capped_pct_points(
+            entry_price, self._cfg.trailing_trigger_pct, self._cfg.trailing_max_trigger_pts
+        )
+        stop_loss = round_to_tick(max(0.5, entry_price - sl_dist))
+        trail_trigger = round_to_tick(entry_price + trig_dist)
         opt_vol_ratio = round(eff_opt_vol / max(trigger.opt_vol_avg, 1.0), 2)
         fut_vol_ratio = round(eff_fut_vol / max(trigger.fut_vol_avg, 1.0), 2)
 
@@ -594,40 +605,63 @@ class OptionBuyingStrategy:
         option_bars_1m: Sequence[Bar1m],
     ) -> Optional[str]:
         """
-        Manage HWM-trailed Initial SL (-12% from entry & high-water mark up to +15%),
-        Breakeven lock (+15%), Chandelier Trail (Highest_High - k * ATR(14), tightening
-        above +30%), optional Hard TP, and configurable EMA(10) exit mode.
+        Three-phase exit & trailing management:
+        1. Phase 1 (0% to < Breakeven trigger): HWM trails by min(stop_loss_pct%, max_stop_loss_pts).
+        2. Phase 2 (>= min(4%, 8 pts)): Locks brokerage-recovered breakeven floor as a cushion.
+        3. Phase 3 (>= min(12%, 15 pts)): Engages Chandelier Trail (k=2.0 -> k=1.2 at min(30%, 40 pts)).
         """
         position.current_price = current_ltp
         if current_ltp > position.highest_price:
             position.highest_price = current_ltp
 
         if position.entry_price > 0:
-            gain_pct = ((position.highest_price - position.entry_price) / position.entry_price) * 100.0
+            gain_pts = position.highest_price - position.entry_price
             cur_gain_pct = ((current_ltp - position.entry_price) / position.entry_price) * 100.0
         else:
-            gain_pct = 0.0
+            gain_pts = 0.0
             cur_gain_pct = 0.0
 
         if self._cfg.hard_tp_pct > 0 and cur_gain_pct >= self._cfg.hard_tp_pct:
             return "TAKE_PROFIT"
 
-        # Phase 1 (0% to < +15%): High-Water-Mark trailing from entry using stop_loss_pct
-        hwm_sl = round_to_tick(
-            max(0.5, position.highest_price * (1.0 - self._cfg.stop_loss_pct / 100.0))
+        # Phase 1: High-Water-Mark trailing from entry using min(stop_loss_pct, max_stop_loss_pts)
+        sl_dist = capped_pct_points(
+            position.highest_price, self._cfg.stop_loss_pct, self._cfg.max_stop_loss_pts
         )
+        hwm_sl = round_to_tick(max(0.5, position.highest_price - sl_dist))
         if hwm_sl > position.stop_loss:
             position.stop_loss = hwm_sl
 
-        # Phase 2 (>= +15%): Breakeven lock + Chandelier Trail
-        if gain_pct >= self._cfg.trailing_trigger_pct:
+        # Phase 2: Brokerage-safe Breakeven floor at min(breakeven_trigger_pct, breakeven_max_trigger_pts)
+        be_trigger_pts = capped_pct_points(
+            position.entry_price,
+            self._cfg.breakeven_trigger_pct,
+            self._cfg.breakeven_max_trigger_pts,
+        )
+        be_sl = brokerage_breakeven_price(
+            position.entry_price,
+            position.quantity,
+            slippage_buffer_pts=self._cfg.breakeven_slippage_buffer_pts,
+        )
+        if position.entry_price > 0 and gain_pts >= be_trigger_pts and be_sl > position.stop_loss:
+            position.stop_loss = be_sl
+
+        # Phase 3: Chandelier Trail at min(trailing_trigger_pct, trailing_max_trigger_pts)
+        trail_trigger_pts = capped_pct_points(
+            position.entry_price,
+            self._cfg.trailing_trigger_pct,
+            self._cfg.trailing_max_trigger_pts,
+        )
+        if position.entry_price > 0 and gain_pts >= trail_trigger_pts:
             position.trailing_active = True
-            breakeven_sl = round_to_tick(
-                position.entry_price * (1.0 + self._cfg.breakeven_buffer_pct / 100.0)
+            tighten_pts = capped_pct_points(
+                position.entry_price,
+                self._cfg.chandelier_tighten_pct,
+                self._cfg.chandelier_tighten_max_pts,
             )
             k = (
                 self._cfg.chandelier_mult_tight
-                if gain_pct >= self._cfg.chandelier_tighten_pct
+                if gain_pts >= tighten_pts
                 else self._cfg.chandelier_mult_base
             )
             chand_raw = chandelier_stop_long(
@@ -639,16 +673,20 @@ class OptionBuyingStrategy:
                 since_ts=position.opened_at,
             )
             if chand_raw is not None:
-                trailed_sl = round_to_tick(max(breakeven_sl, chand_raw))
+                trailed_sl = round_to_tick(max(be_sl, chand_raw))
             else:
                 pct_trail = position.highest_price * (1.0 - self._cfg.trailing_sl_offset_pct / 100.0)
-                trailed_sl = round_to_tick(max(breakeven_sl, pct_trail))
+                trailed_sl = round_to_tick(max(be_sl, pct_trail))
 
             if trailed_sl > position.stop_loss:
                 position.stop_loss = trailed_sl
 
         if current_ltp <= position.stop_loss:
-            return "TRAILING_SL" if position.trailing_active else "STOP_LOSS"
+            if position.trailing_active:
+                return "TRAILING_SL"
+            if position.entry_price > 0 and position.stop_loss >= position.entry_price:
+                return "BREAKEVEN_SL"
+            return "STOP_LOSS"
 
         ema_mode = self._cfg.exit_ema10_mode.upper()
         run_ema10 = (ema_mode == "ALWAYS") or (

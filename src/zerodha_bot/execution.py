@@ -37,6 +37,28 @@ def estimate_zerodha_option_charges(
     return round(brokerage + stt + exchange_txn + sebi + stamp + gst, 2)
 
 
+def capped_pct_points(price: float, pct: float, max_pts: float) -> float:
+    """Return `price * pct / 100`, capped at `max_pts` when `max_pts > 0`."""
+    raw = max(0.0, price) * (max(0.0, pct) / 100.0)
+    if max_pts > 0:
+        return min(raw, max_pts)
+    return raw
+
+
+def brokerage_breakeven_price(
+    entry_price: float,
+    quantity: int,
+    slippage_buffer_pts: float = 1.0,
+) -> float:
+    """Return tick-rounded option price that recovers round-trip Zerodha charges + slippage."""
+    if entry_price <= 0:
+        return 0.0
+    qty = max(1, int(quantity))
+    charges = estimate_zerodha_option_charges(entry_price, entry_price, qty)
+    charges_per_unit = charges / float(qty)
+    return round_to_tick(entry_price + charges_per_unit + max(0.0, slippage_buffer_pts))
+
+
 class ExecutionEngine:
     """Places entry, resting broker-side SL, and exit orders in paper or live mode."""
 
@@ -120,10 +142,16 @@ class ExecutionEngine:
             orders.append(entry_order)
             fill_price = entry_order.average_price if entry_order.average_price > 0 else signal.entry_price
 
-        sl_pct = self._cfg.strategy.stop_loss_pct / 100.0
-        trig_pct = self._cfg.strategy.trailing_trigger_pct / 100.0
-        stop_loss = round_to_tick(max(0.5, fill_price * (1.0 - sl_pct)))
-        target = round_to_tick(fill_price * (1.0 + trig_pct))
+        sl_dist = capped_pct_points(
+            fill_price, self._cfg.strategy.stop_loss_pct, self._cfg.strategy.max_stop_loss_pts
+        )
+        trig_dist = capped_pct_points(
+            fill_price,
+            self._cfg.strategy.trailing_trigger_pct,
+            self._cfg.strategy.trailing_max_trigger_pts,
+        )
+        stop_loss = round_to_tick(max(0.5, fill_price - sl_dist))
+        target = round_to_tick(fill_price + trig_dist)
 
         if self._cfg.mode == BotMode.LIVE and self._cfg.enable_broker_sl_order:
             sl_req = self._build_broker_sl_request(

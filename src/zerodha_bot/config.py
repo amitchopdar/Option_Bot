@@ -111,9 +111,9 @@ class StrategyConfig:
     spike_tier3_max_price: float = 80.0
     spike_tier3_pct: float = 30.0
     require_entry_above_ema10: bool = True
-    profit_breakeven_inr: float = 1_000.0
-    profit_trail_start_inr: float = 2_000.0
-    profit_trail_step_inr: float = 1_000.0
+    profit_breakeven_inr: float = 2_500.0
+    profit_trail_start_inr: float = 3_500.0
+    profit_trail_step_inr: float = 2_000.0
     profit_trail_lock_inr: float = 500.0
     profit_ema20_switch_inr: float = 5_000.0
     candidate_strike_offsets: tuple[int, ...] = (0, -1)  # 0=ATM, -1=1-step ITM (used in STAGE2_MA)
@@ -371,9 +371,9 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         spike_tier3_max_price=get_float("SPIKE_TIER3_MAX_PRICE", 80.0),
         spike_tier3_pct=get_float("SPIKE_TIER3_PCT", 30.0),
         require_entry_above_ema10=_parse_bool(merged.get("REQUIRE_ENTRY_ABOVE_EMA10"), True),
-        profit_breakeven_inr=get_float("PROFIT_BREAKEVEN_INR", 1_000.0),
-        profit_trail_start_inr=get_float("PROFIT_TRAIL_START_INR", 2_000.0),
-        profit_trail_step_inr=max(100.0, get_float("PROFIT_TRAIL_STEP_INR", 1_000.0)),
+        profit_breakeven_inr=get_float("PROFIT_BREAKEVEN_INR", 2_500.0),
+        profit_trail_start_inr=get_float("PROFIT_TRAIL_START_INR", 3_500.0),
+        profit_trail_step_inr=max(100.0, get_float("PROFIT_TRAIL_STEP_INR", 2_000.0)),
         profit_trail_lock_inr=get_float("PROFIT_TRAIL_LOCK_INR", 500.0),
         profit_ema20_switch_inr=get_float("PROFIT_EMA20_SWITCH_INR", 5_000.0),
         candidate_strike_offsets=candidate_offsets,

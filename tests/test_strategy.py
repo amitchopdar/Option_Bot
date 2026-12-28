@@ -861,27 +861,42 @@ def test_inr_profit_staircase_20ema_and_70pct_partial_tp() -> None:
         entry_order_id="ORD-STAIR",
     )
 
-    # Profit = 1040 (>= 1000): SL moves to cost + brokerage (>= 0 net PnL at SL)
+    # Profit = 2080 (< 2500): SL remains at initial 10 EMA (42.0)
     bars_20 = _make_bars_from_closes([45.0] * 20)
-    assert strat.check_exit(pos, 54.0, bars_20) is None
+    assert strat.check_exit(pos, 58.0, bars_20) is None
+    assert pos.trailing_active is False
+    assert pos.stop_loss == 42.0
+
+    # Profit = 2600 (>= 2500): SL moves to cost + brokerage (>= 0 net PnL at SL)
+    assert strat.check_exit(pos, 60.0, bars_20) is None
     assert pos.trailing_active is True
     assert pos.stop_loss > 50.0
     net_be = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
     assert net_be >= 0.0
 
-    # Profit = 2080 (> 2000): SL locks +500 + brokerage
-    assert strat.check_exit(pos, 58.0, bars_20) is None
+    # Profit = 3640 (> 3500): SL locks +500 + brokerage
+    assert strat.check_exit(pos, 64.0, bars_20) is None
     net_500 = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
-    assert net_500 >= 500.0
+    assert 500.0 <= net_500 < 1000.0
 
-    # Profit = 3120 (> 3000): SL locks +1000 + brokerage
-    assert strat.check_exit(pos, 62.0, bars_20) is None
+    # Profit = 4680 (< 5500): stays locked at +500 + brokerage (requires +2000 step to 5500)
+    assert strat.check_exit(pos, 68.0, bars_20) is None
+    net_still_500 = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
+    assert 500.0 <= net_still_500 < 1000.0
+
+    # Profit = 5720 (>= 5500): SL steps up to +1000 + brokerage when 20 EMA (45.0) is lower
+    assert strat.check_exit(pos, 72.0, bars_20) is None
     net_1000 = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
-    assert net_1000 >= 1000.0
+    assert 1000.0 <= net_1000 < 1500.0
 
-    # Profit > 5000 (e.g. 72.0 -> +5720) with 20 EMA at 66.0 (> step SL ~57.9): SL jumps to 66.0!
+    # At profit = 7800 (>= 7500) with 20 EMA still below step SL: steps up to +1500 + brokerage;
+    # when 20 EMA (66.0) is higher, SL jumps to max(locked SL, 20 EMA) = 66.0!
+    assert strat.check_exit(pos, 80.0, bars_20) is None
+    net_1500 = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
+    assert net_1500 >= 1500.0
+
     bars_20_high = _make_bars_from_closes([66.0] * 25)
-    assert strat.check_exit(pos, 72.0, bars_20_high) is None
+    assert strat.check_exit(pos, 80.0, bars_20_high) is None
     assert pos.stop_loss == 66.0
 
     # At +100% (100.0): TP1 books ceil(4 * 0.50) = 2 lots (130 of 260), leaving 2 lots (130)

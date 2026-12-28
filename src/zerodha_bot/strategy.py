@@ -793,9 +793,9 @@ class OptionBuyingStrategy:
         """
         INR Profit-Staircase SL & 20 EMA Switch:
         - Initial SL: Option 1m EMA(10) (set at entry)
-        - >= 1000 INR profit: SL moves to cost + brokerage breakeven
-        - > 2000 INR profit: SL locks +500 INR + brokerage, and +500 per +1000 INR profit
-        - > 5000 INR profit (or post-70% runner): SL = max(already locked SL, step SL, 1m EMA(20))
+        - >= 2500 INR profit: SL moves to cost + brokerage breakeven
+        - > 3500 INR profit: SL locks +500 INR + brokerage, and +500 per +2000 INR profit
+        - > 5000 INR profit (or post-TP1 runner): SL = max(already locked SL, step SL, 1m EMA(20))
         """
         position.current_price = current_ltp
         if current_ltp > position.highest_price:
@@ -811,7 +811,8 @@ class OptionBuyingStrategy:
                 position.stop_loss = be_sl
 
         if peak_gross_inr > self._cfg.profit_trail_start_inr:
-            steps = int(peak_gross_inr // self._cfg.profit_trail_step_inr) - 1
+            step_inr = max(1.0, self._cfg.profit_trail_step_inr)
+            steps = 1 + int((peak_gross_inr - self._cfg.profit_trail_start_inr) // step_inr)
             locked_inr = max(1, steps) * self._cfg.profit_trail_lock_inr
             step_sl = brokerage_plus_profit_price(position.entry_price, qty, locked_inr)
             if step_sl > position.stop_loss:

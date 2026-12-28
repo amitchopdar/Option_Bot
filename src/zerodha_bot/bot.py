@@ -85,6 +85,9 @@ class TradingBot:
         self._trigger_wake_event = threading.Event()
         self._armed_triggers: Dict[str, List[ArmedTrigger]] = {}
         self._pending_trigger_hits: List[Tuple[ArmedTrigger, float, int, int]] = []
+        self._ws_pos_lock = threading.Lock()
+        self._pos_id_to_token: Dict[str, int] = {}
+        self._ws_pos_watch: Dict[int, Dict[str, float]] = {}
 
         if config.volumetric_ob.enabled and config.volumetric_ob.mode.upper() != "OFF":
             state_dir = Path(config.volumetric_ob.state_dir)
@@ -155,13 +158,90 @@ class TradingBot:
             f"Open Positions:\n{pos_block}"
         )
 
+    def _compute_ws_watch_bounds(self, pos: Position) -> Tuple[float, float]:
+        """Return (next_profit_milestone_ltp, stop_loss_floor) for instant WS wakeup."""
+        milestones: List[float] = []
+        if self._cfg.strategy.exit_mode.upper() == "INR_PROFIT_STAIRCASE" and pos.entry_price > 0 and pos.quantity > 0:
+            qty = float(pos.quantity)
+            peak_gross = (pos.highest_price - pos.entry_price) * qty
+            cfg = self._cfg.strategy
+            if peak_gross < cfg.profit_breakeven_inr:
+                milestones.append(pos.entry_price + cfg.profit_breakeven_inr / qty)
+            elif peak_gross <= cfg.profit_trail_start_inr:
+                milestones.append(pos.entry_price + (cfg.profit_trail_start_inr + 0.01) / qty)
+            else:
+                step_inr = max(1.0, cfg.profit_trail_step_inr)
+                next_step = 1 + int((peak_gross - cfg.profit_trail_start_inr) // step_inr)
+                milestones.append(pos.entry_price + (cfg.profit_trail_start_inr + next_step * step_inr) / qty)
+
+            if not pos.partial_profit_booked and cfg.partial_tp_trigger_pct > 0:
+                milestones.append(pos.entry_price * (1.0 + cfg.partial_tp_trigger_pct / 100.0))
+            elif pos.partial_profit_booked and not pos.tp2_profit_booked and cfg.partial_tp2_trigger_pct > 0:
+                milestones.append(pos.entry_price * (1.0 + cfg.partial_tp2_trigger_pct / 100.0))
+
+        next_milestone = min(milestones) if milestones else 0.0
+        return next_milestone, float(pos.stop_loss)
+
+    def _sync_ws_position_watch(self, pos: Position, token: Optional[int] = None) -> Optional[int]:
+        """Register/update live WebSocket peak & milestone bounds for an open position."""
+        tok = token or self._pos_id_to_token.get(pos.position_id)
+        if not tok or tok <= 0 or not pos.is_open:
+            return None
+        self._pos_id_to_token[pos.position_id] = tok
+        next_m, sl_floor = self._compute_ws_watch_bounds(pos)
+        with self._ws_pos_lock:
+            prev_peak = float(self._ws_pos_watch.get(tok, {}).get("peak", 0.0))
+            self._ws_pos_watch[tok] = {
+                "peak": max(prev_peak, float(pos.highest_price)),
+                "next_milestone": next_m,
+                "sl_floor": sl_floor,
+            }
+        return tok
+
+    def _unwatch_position_token(self, position_id: str) -> None:
+        tok = self._pos_id_to_token.pop(position_id, None)
+        if tok:
+            with self._ws_pos_lock:
+                self._ws_pos_watch.pop(tok, None)
+
+    def _record_closed_position_event(self, pos: Position, exit_price_hint: float, now: datetime) -> None:
+        """Persist closure, update risk ledger, log EXIT, and send Telegram notification."""
+        self._unwatch_position_token(pos.position_id)
+        self._storage.upsert_position(pos, self._cfg.mode.value)
+        self._risk.record_exit(pos.realized_pnl, pos.exit_reason, now)
+        exit_px = pos.exit_price or exit_price_hint
+        self._log.info(
+            "EXIT [%s] %s @ %.2f (%s) | Net PnL=INR %.2f",
+            pos.underlying,
+            pos.tradingsymbol,
+            exit_px,
+            pos.exit_reason,
+            pos.realized_pnl,
+        )
+        self._notifier.send(
+            f"EXIT {pos.underlying}",
+            f"{pos.tradingsymbol} @ {exit_px:.2f} ({pos.exit_reason})\n"
+            f"Net PnL: INR {pos.realized_pnl:.2f} | Charges: INR {pos.charges:.2f}",
+        )
+
     def _on_ws_tick(self, tick: Any) -> None:
-        """WebSocket tick listener: checks pre-calculated ATM/ITM triggers and wakes main thread."""
-        if self._paused or self._broker is None:
-            return
+        """WebSocket tick listener: tracks open-position peaks & armed ATM/ITM entry triggers."""
         tok = int(getattr(tick, "instrument_token", 0) or 0)
         ltp = float(getattr(tick, "ltp", 0.0) or 0.0)
         if tok <= 0 or ltp <= 0:
+            return
+
+        with self._ws_pos_lock:
+            watch = self._ws_pos_watch.get(tok)
+            if watch is not None:
+                if ltp > watch["peak"]:
+                    watch["peak"] = ltp
+                next_m = watch["next_milestone"]
+                sl_floor = watch["sl_floor"]
+                if (next_m > 0.0 and ltp >= next_m) or (sl_floor > 0.0 and ltp <= sl_floor):
+                    self._trigger_wake_event.set()
+
+        if self._paused or self._broker is None:
             return
 
         with self._trigger_lock:
@@ -221,6 +301,8 @@ class TradingBot:
 
         pos, orders = self._execution.open_position(signal, decision.quantity, now=now)
         self._open_positions.append(pos)
+        self._sync_ws_position_watch(pos, signal.contract.instrument_token)
+        self._broker.ensure_ws_subscribed([signal.contract.instrument_token])
         self._risk.record_entry(now)
         for ord_res in orders:
             self._storage.log_order(ord_res, self._cfg.mode.value)
@@ -303,8 +385,7 @@ class TradingBot:
             ltp = self._broker.get_quote_ltp(pos.exchange, pos.tradingsymbol)
             order = self._execution.close_position(pos, ltp, "TELEGRAM_SQUAREOFF", now=now)
             self._storage.log_order(order, self._cfg.mode.value)
-            self._storage.upsert_position(pos, self._cfg.mode.value)
-            self._risk.record_exit(pos.realized_pnl, "TELEGRAM_SQUAREOFF", now)
+            self._record_closed_position_event(pos, ltp, now)
             lines.append(
                 f"Closed {pos.tradingsymbol} @ {pos.exit_price or ltp:.2f} | Net PnL: INR {pos.realized_pnl:.2f}"
             )
@@ -567,8 +648,7 @@ class TradingBot:
         # Reconcile live broker positions first
         reconciled = self._execution.reconcile_live_positions(self._open_positions, now=now)
         for closed_pos in reconciled:
-            self._storage.upsert_position(closed_pos, self._cfg.mode.value)
-            self._risk.record_exit(closed_pos.realized_pnl, closed_pos.exit_reason, now)
+            self._record_closed_position_event(closed_pos, closed_pos.current_price, now)
             orders_closed += 1
         self._open_positions = [p for p in self._open_positions if p.is_open]
 
@@ -639,13 +719,36 @@ class TradingBot:
                         else self._broker.get_quote_ltp(pos.exchange, pos.tradingsymbol)
                     )
                     pos_opt_bars: Sequence[Bar1m] = []
-                    if quote is not None:
+                    tok = self._sync_ws_position_watch(
+                        pos, quote.instrument_token if quote is not None else None
+                    )
+                    if tok is not None:
+                        self._broker.ensure_ws_subscribed([tok])
+                        with self._ws_pos_lock:
+                            watch = self._ws_pos_watch.get(tok)
+                            if watch is not None and watch["peak"] > pos.highest_price:
+                                pos.highest_price = watch["peak"]
                         pos_opt_bars = self._broker.get_1m_bars(
-                            quote.instrument_token,
-                            quote.exchange,
-                            quote.tradingsymbol,
+                            tok,
+                            pos.exchange,
+                            pos.tradingsymbol,
                             lookback_bars=60,
                         )
+                        forming_bar = self._broker.get_forming_1m_bar(tok)
+                        opened_min = pos.opened_at.replace(second=0, microsecond=0)
+                        now_min = now.replace(second=0, microsecond=0)
+                        if (
+                            forming_bar is not None
+                            and opened_min < forming_bar.timestamp.replace(second=0, microsecond=0) <= now_min
+                            and forming_bar.high > pos.highest_price
+                        ):
+                            pos.highest_price = forming_bar.high
+                    opened_min = pos.opened_at.replace(second=0, microsecond=0)
+                    now_min = now.replace(second=0, microsecond=0)
+                    for bar in pos_opt_bars:
+                        bar_min = bar.timestamp.replace(second=0, microsecond=0)
+                        if opened_min < bar_min <= now_min and bar.high > pos.highest_price:
+                            pos.highest_price = bar.high
 
                     prev_sl = pos.stop_loss
                     exit_reason: Optional[str] = None
@@ -659,22 +762,8 @@ class TradingBot:
                     if exit_reason:
                         order = self._execution.close_position(pos, ltp, exit_reason, now=now)
                         self._storage.log_order(order, self._cfg.mode.value)
-                        self._storage.upsert_position(pos, self._cfg.mode.value)
-                        self._risk.record_exit(pos.realized_pnl, exit_reason, now)
+                        self._record_closed_position_event(pos, ltp, now)
                         orders_closed += 1
-                        self._log.info(
-                            "EXIT [%s] %s @ %.2f (%s) | Net PnL=INR %.2f",
-                            pos.underlying,
-                            pos.tradingsymbol,
-                            pos.exit_price or ltp,
-                            exit_reason,
-                            pos.realized_pnl,
-                        )
-                        self._notifier.send(
-                            f"EXIT {pos.underlying}",
-                            f"{pos.tradingsymbol} @ {pos.exit_price or ltp:.2f} ({exit_reason})\n"
-                            f"Net PnL: INR {pos.realized_pnl:.2f} | Charges: INR {pos.charges:.2f}",
-                        )
                     else:
                         for tp_stage, tp_label, tp_fn in (
                             (1, "TP1", self._strategy.check_partial_tp),
@@ -751,6 +840,7 @@ class TradingBot:
                                 f"TRAILING SL {pos.underlying}",
                                 f"{pos.tradingsymbol}\nLTP: {ltp:.2f} | High: {pos.highest_price:.2f} | New SL: {pos.stop_loss:.2f}",
                             )
+                        self._sync_ws_position_watch(pos, tok)
                         self._storage.upsert_position(pos, self._cfg.mode.value)
 
                 self._open_positions = [p for p in self._open_positions if p.is_open]

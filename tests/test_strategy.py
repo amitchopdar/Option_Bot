@@ -1247,3 +1247,152 @@ def test_lowest_margin_strike_and_banknifty_nifty_sensex_margin_cascade(tmp_path
         assert br2.entry_sequence == ["BANKNIFTYDEC52000CE", "NIFTYDEC24350CE", "SENSEXDEC80000CE"]
     finally:
         bot2.close()
+
+
+def test_ws_peak_staircase_and_reconciled_broker_sl_notification(tmp_path: Path) -> None:
+    """
+    Verify:
+    1. Intrabar WebSocket peak (> +3500 INR) wakes main thread and locks +500 staircase SL even if LTP pulls back before poll.
+    2. When the resting broker SL fills between cycles (`BROKER_SL_HIT`), bot sends the EXIT Telegram notification.
+    """
+    from zerodha_bot.bot import TradingBot
+    from zerodha_bot.config import BotConfig, RiskConfig
+    from zerodha_bot.execution import estimate_zerodha_option_charges
+    from zerodha_bot.kite_adapter import BrokerClient
+    from zerodha_bot.models import BotMode, OrderRequest, OrderResult, OrderStatus, OrderType, Side
+    from zerodha_bot.notifier import Notifier
+    from zerodha_bot.ws_feed import LiveTick
+
+    class _CaptureNotifier(Notifier):
+        def __init__(self) -> None:
+            self.messages: list[tuple[str, str]] = []
+
+        def send(self, title: str, message: str) -> bool:
+            self.messages.append((title, message))
+            return True
+
+    class _WsSpikeBroker(BrokerClient):
+        def __init__(self) -> None:
+            self.ltp_val = 57.6
+            self.net_qty = 0
+            self.sl_filled = False
+            self.sl_fill_px = 77.3
+            self.modified_sl: list[float] = []
+
+        def validate_session(self) -> bool:
+            return True
+
+        def get_nearest_futures(self, spec) -> FuturesContract:
+            raise NotImplementedError
+
+        def get_weekly_option_chain(self, spec, strikes_each_side: int = 8) -> OptionChainSnapshot:
+            q = OptionQuote(
+                "BANKNIFTY26DEC63800CE",
+                3001,
+                "NFO",
+                "BANKNIFTY",
+                date(2026, 12, 29),
+                63800.0,
+                OptionType.CE,
+                30,
+                self.ltp_val,
+                self.ltp_val - 0.1,
+                self.ltp_val,
+                500_000,
+                10_000,
+                50_000,
+            )
+            return OptionChainSnapshot(
+                "BANKNIFTY",
+                63340.0,
+                63350.0,
+                date(2026, 12, 29),
+                63300.0,
+                datetime(2026, 12, 28, 14, 42),
+                calls={63800.0: q},
+                puts={},
+            )
+
+        def get_1m_bars(self, instrument_token: int, exchange: str, tradingsymbol: str, lookback_bars: int = 240) -> list[Bar1m]:
+            return _make_bars_from_closes([57.8] * 25, start_dt=datetime(2026, 12, 28, 14, 15))
+
+        def get_quote_ltp(self, exchange: str, tradingsymbol: str) -> float:
+            return self.ltp_val
+
+        def place_order(self, request: OrderRequest) -> OrderResult:
+            if request.order_type in (OrderType.SL, OrderType.SLM):
+                return OrderResult("SL-ORD-1", OrderStatus.OPEN, request.tradingsymbol, request.side, request.order_type, request.quantity, request.trigger_price, datetime.now(), request.tag)
+            if request.side == Side.BUY:
+                self.net_qty = request.quantity
+                return OrderResult("ENT-ORD-1", OrderStatus.COMPLETE, request.tradingsymbol, request.side, request.order_type, request.quantity, 74.09, datetime.now(), request.tag)
+            self.net_qty = 0
+            return OrderResult("EX-ORD-1", OrderStatus.COMPLETE, request.tradingsymbol, request.side, request.order_type, request.quantity, self.ltp_val, datetime.now(), request.tag)
+
+        def modify_order(self, order_id: str, trigger_price: float = 0.0, price: float = 0.0, quantity: int = 0) -> bool:
+            if trigger_price > 0:
+                self.modified_sl.append(trigger_price)
+            return True
+
+        def cancel_order(self, order_id: str) -> bool:
+            return True
+
+        def get_order_status(self, order_id: str) -> OrderResult | None:
+            if order_id == "SL-ORD-1" and self.sl_filled:
+                return OrderResult("SL-ORD-1", OrderStatus.COMPLETE, "BANKNIFTY26DEC63800CE", Side.SELL, OrderType.SL, 180, self.sl_fill_px, datetime.now())
+            return None
+
+        def find_order_by_tag(self, tag: str) -> OrderResult | None:
+            return None
+
+        def get_net_positions(self) -> dict[str, int]:
+            return {"BANKNIFTY26DEC63800CE": self.net_qty} if self.net_qty > 0 else {}
+
+        def get_available_margin(self) -> float:
+            return 100_000.0
+
+    notifier = _CaptureNotifier()
+    broker = _WsSpikeBroker()
+    bot = TradingBot(
+        BotConfig(
+            mode=BotMode.LIVE,
+            use_simulated_feed=False,
+            underlyings=["BANKNIFTY"],
+            db_path=str(tmp_path / "ws_peak.sqlite"),
+            risk=RiskConfig(),
+            strategy=StrategyConfig(),
+        ),
+        broker=broker,
+        notifier=notifier,
+    )
+    try:
+        # 1. Establish base & trigger +34% spike entry @ 74.09 (180 qty)
+        bot.run_cycle(override_now=datetime(2026, 12, 28, 14, 41, 30))
+        broker.ltp_val = 77.1
+        bot.run_cycle(override_now=datetime(2026, 12, 28, 14, 42, 26))
+        assert len(bot.open_positions) == 1
+        pos = bot.open_positions[0]
+
+        # 2. Intrabar WebSocket flashes to 93.75 (+3538.80 > 3500!) then pulls back to 90.0 before poll
+        bot._on_ws_tick(LiveTick(3001, 93.75, 100_000, 500_000, 93.7, 93.8, datetime(2026, 12, 28, 14, 56, 1)))
+        assert bot._trigger_wake_event.is_set()
+        broker.ltp_val = 90.0  # pulled back to +2863.80 before cycle runs!
+        bot.run_cycle(override_now=datetime(2026, 12, 28, 14, 56, 4))
+
+        assert pos.highest_price == 93.75
+        net_locked = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(pos.entry_price, pos.stop_loss, pos.quantity)
+        assert net_locked >= 500.0
+        assert broker.modified_sl[-1] == pos.stop_loss
+
+        # 3. Broker SL order fills between cycles -> reconciliation must send EXIT Telegram notification!
+        broker.net_qty = 0
+        broker.sl_filled = True
+        broker.sl_fill_px = pos.stop_loss
+        broker.ltp_val = 65.0  # normal quote pullback (avoid synthetic re-entry on 57.8 fallback bar)
+        rep = bot.run_cycle(override_now=datetime(2026, 12, 28, 15, 0, 14))
+        assert rep.orders_closed == 1
+        assert len(bot.open_positions) == 0
+        exit_alerts = [(t, m) for t, m in notifier.messages if t == "EXIT BANKNIFTY"]
+        assert len(exit_alerts) == 1
+        assert "BROKER_SL_HIT" in exit_alerts[0][1]
+    finally:
+        bot.close()

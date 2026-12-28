@@ -660,7 +660,7 @@ def test_expiry_filter_and_spot_range_spike_candidates() -> None:
     from zerodha_bot.option_chain import OptionChainAnalyzer, is_expiry_or_minus_one_day
 
     cfg = load_config()
-    assert cfg.underlyings == ["NIFTY", "SENSEX", "BANKNIFTY"]
+    assert cfg.underlyings == ["BANKNIFTY", "NIFTY", "SENSEX"]
     assert cfg.poll_interval_seconds == 5
     assert cfg.risk.max_open_positions == 3
     assert cfg.risk.lots_by_underlying == {"NIFTY": 4, "SENSEX": 6, "BANKNIFTY": 6}
@@ -1047,3 +1047,156 @@ def test_bot_expiry_filter_and_multi_index_margin_gate(tmp_path: Path) -> None:
         assert len(bot_low.open_positions) == 0
     finally:
         bot_low.close()
+
+
+def test_lowest_margin_strike_and_banknifty_nifty_sensex_margin_cascade(tmp_path: Path) -> None:
+    """
+    Verify:
+    1. Multiple qualifying spikes within the same index pick the lowest-margin strike.
+    2. Across indices, priority is BANKNIFTY -> NIFTY -> SENSEX with live margin recalculation.
+    """
+    from zerodha_bot.bot import TradingBot
+    from zerodha_bot.config import BotConfig, RiskConfig
+    from zerodha_bot.kite_adapter import BrokerClient
+    from zerodha_bot.models import BotMode, OrderRequest, OrderResult, OrderStatus, OrderType, Side
+
+    # 1. Lowest-margin contract wins inside NIFTY even if the pricier strike had higher % gain
+    cfg = StrategyConfig()
+    strat = OptionBuyingStrategy(cfg)
+    spec = DEFAULT_UNDERLYINGS["NIFTY"]
+    t0 = datetime(2026, 12, 28, 10, 0, 0)
+    t1 = t0 + timedelta(seconds=60)
+
+    q_expensive = OptionQuote("NIFTYDEC24300CE", 101, "NFO", "NIFTY", date(2026, 12, 29), 24300.0, OptionType.CE, 65, 65.0, 64.8, 65.0, 500_000, 10_000, 50_000)
+    q_cheaper = OptionQuote("NIFTYDEC24450CE", 102, "NFO", "NIFTY", date(2026, 12, 29), 24450.0, OptionType.CE, 65, 40.0, 39.8, 40.0, 500_000, 10_000, 50_000)
+    snap = OptionChainSnapshot("NIFTY", 24350.0, 24360.0, date(2026, 12, 29), 24350.0, t1, calls={24300.0: q_expensive, 24450.0: q_cheaper}, puts={})
+
+    # 24300CE jumped +62.5% (40 -> 65); 24450CE jumped +53.8% (26 -> 40). 24450CE requires lower margin -> wins!
+    bars_exp = _make_bars_from_closes([40.0] * 15, start_dt=t0 - timedelta(minutes=15))
+    bars_cheap = _make_bars_from_closes([26.0] * 15, start_dt=t0 - timedelta(minutes=15))
+    strat.record_option_price(101, t0, 40.0)
+    strat.record_option_price(102, t0, 26.0)
+    sig = strat.evaluate_momentum_spike(
+        spec,
+        snap,
+        [q_expensive, q_cheaper],
+        {101: bars_exp, 102: bars_cheap},
+        now=t1,
+        live_ltp_by_token={101: 65.0, 102: 40.0},
+    )
+    assert sig is not None
+    assert sig.contract.tradingsymbol == "NIFTYDEC24450CE"
+    assert sig.entry_price == 40.0
+
+    # 2. Priority order BANKNIFTY -> NIFTY -> SENSEX with static/lagging broker margin capped sequentially
+    class _CascadeBroker(BrokerClient):
+        def __init__(self, initial_margin: float) -> None:
+            self.initial_margin = initial_margin
+            self.ltp_val = 60.0
+            self.entry_sequence: list[str] = []
+
+        def validate_session(self) -> bool:
+            return True
+
+        def get_nearest_futures(self, s) -> FuturesContract:
+            raise NotImplementedError
+
+        def get_weekly_option_chain(self, s, strikes_each_side: int = 8) -> OptionChainSnapshot:
+            spot_map = {"BANKNIFTY": 52000.0, "NIFTY": 24350.0, "SENSEX": 80000.0}
+            tok_map = {"BANKNIFTY": 3001, "NIFTY": 1001, "SENSEX": 2001}
+            sp = spot_map[s.symbol]
+            q = OptionQuote(
+                f"{s.symbol}DEC{int(sp)}CE",
+                tok_map[s.symbol],
+                s.fo_exchange,
+                s.symbol,
+                date(2026, 12, 28),
+                sp,
+                OptionType.CE,
+                s.lot_size,
+                self.ltp_val,
+                self.ltp_val - 0.1,
+                self.ltp_val,
+                500_000,
+                10_000,
+                50_000,
+            )
+            return OptionChainSnapshot(s.symbol, sp, sp, date(2026, 12, 28), sp, datetime(2026, 12, 28, 10, 0), calls={sp: q}, puts={})
+
+        def get_1m_bars(self, instrument_token: int, exchange: str, tradingsymbol: str, lookback_bars: int = 240) -> list[Bar1m]:
+            return _make_bars_from_closes([60.0] * 25, start_dt=datetime(2026, 12, 28, 9, 15))
+
+        def get_quote_ltp(self, exchange: str, tradingsymbol: str) -> float:
+            return self.ltp_val
+
+        def place_order(self, request: OrderRequest) -> OrderResult:
+            if request.order_type == OrderType.MARKET and request.side == Side.BUY:
+                self.entry_sequence.append(request.tradingsymbol)
+                return OrderResult("E-1", OrderStatus.COMPLETE, request.tradingsymbol, request.side, request.order_type, request.quantity, self.ltp_val, datetime.now(), request.tag)
+            return OrderResult("SL-1", OrderStatus.OPEN, request.tradingsymbol, request.side, request.order_type, request.quantity, request.trigger_price, datetime.now(), request.tag)
+
+        def modify_order(self, order_id: str, trigger_price: float = 0.0, price: float = 0.0, quantity: int = 0) -> bool:
+            return True
+
+        def cancel_order(self, order_id: str) -> bool:
+            return True
+
+        def get_order_status(self, order_id: str) -> OrderResult | None:
+            return None
+
+        def find_order_by_tag(self, tag: str) -> OrderResult | None:
+            return None
+
+        def get_net_positions(self) -> dict[str, int]:
+            return {}
+
+        def get_available_margin(self) -> float:
+            # Intentionally static (simulating lagged broker margins API) so cycle_margin_floor enforces cascade!
+            return self.initial_margin
+
+    # Even if UNDERLYINGS is reversed in config, priority is BANKNIFTY -> NIFTY -> SENSEX.
+    # Margin = 33,000: BANKNIFTY costs 180*78=14,040 (+1000<=33,000) -> enters! Rem=18,960.
+    # NIFTY costs 260*78=20,280 (+1000=21,280 > 18,960) -> skipped!
+    # SENSEX costs 120*78=9,360 (+1000=10,360 <= 18,960) -> enters!
+    br1 = _CascadeBroker(initial_margin=33_000.0)
+    bot1 = TradingBot(
+        BotConfig(
+            mode=BotMode.LIVE,
+            use_simulated_feed=False,
+            underlyings=["SENSEX", "NIFTY", "BANKNIFTY"],
+            db_path=str(tmp_path / "cascade1.sqlite"),
+            risk=RiskConfig(),
+            strategy=StrategyConfig(),
+        ),
+        broker=br1,
+    )
+    try:
+        bot1.run_cycle(override_now=datetime(2026, 12, 28, 10, 0, 0))
+        br1.ltp_val = 78.0
+        rep1 = bot1.run_cycle(override_now=datetime(2026, 12, 28, 10, 1, 0))
+        assert rep1.orders_opened == 2
+        assert br1.entry_sequence == ["BANKNIFTYDEC52000CE", "SENSEXDEC80000CE"]
+    finally:
+        bot1.close()
+
+    # With 45,000 margin: all 3 enter in exact priority order BANKNIFTY -> NIFTY -> SENSEX
+    br2 = _CascadeBroker(initial_margin=45_000.0)
+    bot2 = TradingBot(
+        BotConfig(
+            mode=BotMode.LIVE,
+            use_simulated_feed=False,
+            underlyings=["SENSEX", "NIFTY", "BANKNIFTY"],
+            db_path=str(tmp_path / "cascade2.sqlite"),
+            risk=RiskConfig(),
+            strategy=StrategyConfig(),
+        ),
+        broker=br2,
+    )
+    try:
+        bot2.run_cycle(override_now=datetime(2026, 12, 28, 10, 0, 0))
+        br2.ltp_val = 78.0
+        rep2 = bot2.run_cycle(override_now=datetime(2026, 12, 28, 10, 1, 0))
+        assert rep2.orders_opened == 3
+        assert br2.entry_sequence == ["BANKNIFTYDEC52000CE", "NIFTYDEC24350CE", "SENSEXDEC80000CE"]
+    finally:
+        bot2.close()

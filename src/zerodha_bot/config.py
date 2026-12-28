@@ -194,7 +194,7 @@ class VolumetricOBConfig:
 class BotConfig:
     mode: BotMode = BotMode.PAPER
     use_simulated_feed: bool = False
-    underlyings: List[str] = field(default_factory=lambda: ["NIFTY", "SENSEX", "BANKNIFTY"])
+    underlyings: List[str] = field(default_factory=lambda: ["BANKNIFTY", "NIFTY", "SENSEX"])
     underlying_specs: Dict[str, UnderlyingSpec] = field(default_factory=lambda: dict(DEFAULT_UNDERLYINGS))
     product: ProductType = ProductType.NRML
     kite_api_key: str = ""
@@ -276,7 +276,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
     product_raw = get_str("PRODUCT_TYPE", "NRML").strip().upper()
     product = ProductType(product_raw) if product_raw in {"MIS", "NRML"} else ProductType.NRML
 
-    underlyings_raw = get_str("UNDERLYINGS", "NIFTY,SENSEX,BANKNIFTY")
+    underlyings_raw = get_str("UNDERLYINGS", "BANKNIFTY,NIFTY,SENSEX")
     underlyings = [u.strip().upper() for u in underlyings_raw.split(",") if u.strip()]
 
     specs = dict(DEFAULT_UNDERLYINGS)

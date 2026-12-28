@@ -26,6 +26,7 @@ from .telegram_control import TelegramCommandHandler, update_env_key
 from .volumetric_order_blocks import VolumetricOrderBlockEngine, floor_5m, to_ist
 
 IST = ZoneInfo("Asia/Kolkata")
+INDEX_ENTRY_PRIORITY: Dict[str, int] = {"BANKNIFTY": 0, "NIFTY": 1, "SENSEX": 2}
 
 
 @dataclass
@@ -195,10 +196,17 @@ class TradingBot:
             self._pending_trigger_hits.append((matched, fill_hint, eff_opt_vol, eff_fut_vol))
             self._trigger_wake_event.set()
 
-    def _execute_signal_entry(self, signal: TradeSignal, spec: UnderlyingSpec, now: datetime) -> bool:
-        """Persist signal, run RiskManager, and open position. Returns True if opened."""
+    def _execute_signal_entry(
+        self,
+        signal: TradeSignal,
+        spec: UnderlyingSpec,
+        now: datetime,
+        margin_cap: Optional[float] = None,
+    ) -> Optional[float]:
+        """Persist signal, run RiskManager, and open position. Returns remaining cycle margin if opened."""
         self._storage.log_signal(signal)
-        avail_margin = self._execution.get_available_margin()
+        raw_margin = self._execution.get_available_margin()
+        avail_margin = raw_margin if margin_cap is None else min(raw_margin, margin_cap)
         decision = self._risk.evaluate_entry(
             signal, spec, self._open_positions, avail_margin, now
         )
@@ -209,7 +217,7 @@ class TradingBot:
                 signal.contract.tradingsymbol,
                 decision.reason,
             )
-            return False
+            return None
 
         pos, orders = self._execution.open_position(signal, decision.quantity, now=now)
         self._open_positions.append(pos)
@@ -234,7 +242,8 @@ class TradingBot:
             f"SL: {pos.stop_loss:.2f} | TGT: {pos.target:.2f}\n"
             f"Reason: {signal.reason}",
         )
-        return True
+        deployed = pos.entry_price * pos.quantity
+        return max(0.0, avail_margin - deployed)
 
     def _process_pending_ws_triggers(self, override_now: Optional[datetime] = None) -> int:
         """Process armed WebSocket trigger hits on the main thread with ATM priority."""
@@ -266,7 +275,7 @@ class TradingBot:
             signal = self._strategy.build_signal_from_armed_trigger(
                 trigger, fill_hint, eff_opt_vol, eff_fut_vol, now=now
             )
-            if self._execute_signal_entry(signal, spec, now):
+            if self._execute_signal_entry(signal, spec, now) is not None:
                 opened += 1
                 handled_underlyings.add(trigger.underlying)
                 with self._trigger_lock:
@@ -564,7 +573,11 @@ class TradingBot:
         self._open_positions = [p for p in self._open_positions if p.is_open]
 
         scanned = 0
-        for symbol in self._cfg.underlyings:
+        cycle_margin_floor: Optional[float] = None
+        ordered_underlyings = sorted(
+            self._cfg.underlyings, key=lambda s: INDEX_ENTRY_PRIORITY.get(s, 99)
+        )
+        for symbol in ordered_underlyings:
             spec = self._cfg.underlying_specs[symbol]
             try:
                 spot_range = self._cfg.strategy.spot_strike_range_by_underlying.get(symbol, 0.0)
@@ -884,8 +897,12 @@ class TradingBot:
                 with self._trigger_lock:
                     self._armed_triggers.pop(symbol, None)
                 signals_generated += 1
-                if self._execute_signal_entry(signal, spec, now):
+                rem_margin = self._execute_signal_entry(
+                    signal, spec, now, margin_cap=cycle_margin_floor
+                )
+                if rem_margin is not None:
                     orders_opened += 1
+                    cycle_margin_floor = rem_margin
 
             except Exception as exc:
                 self._log.exception("Cycle error for %s: %s", symbol, exc)

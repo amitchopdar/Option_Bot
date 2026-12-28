@@ -139,7 +139,9 @@ class OptionBuyingStrategy:
             )
             return None
 
-        best_choice: Optional[Tuple[float, OptionQuote, float, float, float, float, float, str]] = None
+        best_choice: Optional[
+            Tuple[Tuple[float, float], OptionQuote, float, float, float, float, float, str]
+        ] = None
         rejections: list[str] = []
 
         for contract in candidates:
@@ -184,9 +186,11 @@ class OptionBuyingStrategy:
                 continue
 
             excess = move_pct - req_pct
-            if best_choice is None or excess > best_choice[0]:
+            est_margin_per_lot = entry_price * (contract.lot_size or spec.lot_size)
+            rank_key = (est_margin_per_lot, -excess)
+            if best_choice is None or rank_key < best_choice[0]:
                 best_choice = (
-                    excess,
+                    rank_key,
                     contract,
                     entry_price,
                     ema10,

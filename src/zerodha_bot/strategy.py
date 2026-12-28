@@ -142,12 +142,14 @@ class OptionBuyingStrategy:
         best_choice: Optional[
             Tuple[Tuple[float, float], OptionQuote, float, float, float, float, float, str]
         ] = None
-        rejections: list[str] = []
+        in_band_rejections: list[Tuple[float, str]] = []
+        other_rejections: list[str] = []
+        out_of_band_count = 0
 
         for contract in candidates:
             opt_bars = option_bars_by_token.get(contract.instrument_token, [])
             if len(opt_bars) < 10:
-                rejections.append(f"{contract.tradingsymbol}:Warmup({len(opt_bars)}<10)")
+                other_rejections.append(f"{contract.tradingsymbol}:Warmup({len(opt_bars)}<10)")
                 continue
 
             live_px = (live_ltp_by_token or {}).get(contract.instrument_token)
@@ -164,25 +166,27 @@ class OptionBuyingStrategy:
                 contract.instrument_token, eval_now, opt_bars, using_live
             )
             if base_px is None or base_px <= 0:
-                rejections.append(f"{contract.tradingsymbol}:Waiting1mBase")
+                other_rejections.append(f"{contract.tradingsymbol}:Waiting1mBase")
                 continue
 
             req_pct = self.required_spike_pct_for_base(base_px, self._cfg)
             if req_pct is None:
-                rejections.append(f"{contract.tradingsymbol}:Base({base_px:.1f} outside 20-80)")
+                out_of_band_count += 1
                 continue
 
             move_pct = ((cur_price - base_px) / base_px) * 100.0
             if move_pct < req_pct:
-                rejections.append(
-                    f"{contract.tradingsymbol}:{move_pct:.1f}%<{req_pct:.0f}%@{base_px:.1f}"
+                in_band_rejections.append(
+                    (move_pct, f"{contract.tradingsymbol}:{move_pct:.1f}%<{req_pct:.0f}%@{base_px:.1f}")
                 )
                 continue
 
             ema10 = ema_series([b.close for b in opt_bars], 10)[-1]
             entry_price = round(contract.ask if contract.ask > 0 else cur_price, 2)
             if self._cfg.require_entry_above_ema10 and entry_price <= ema10:
-                rejections.append(f"{contract.tradingsymbol}:<=EMA10({entry_price:.1f}<={ema10:.1f})")
+                in_band_rejections.append(
+                    (move_pct, f"{contract.tradingsymbol}:<=EMA10({entry_price:.1f}<={ema10:.1f})")
+                )
                 continue
 
             excess = move_pct - req_pct
@@ -201,7 +205,11 @@ class OptionBuyingStrategy:
                 )
 
         if best_choice is None:
-            self.last_diagnostic = f"MomentumSpike | {', '.join(rejections[:8])}"
+            in_band_rejections.sort(key=lambda item: item[0], reverse=True)
+            parts = [msg for _, msg in in_band_rejections[:15]] + other_rejections[:4]
+            if out_of_band_count:
+                parts.append(f"+{out_of_band_count} outside 20-80")
+            self.last_diagnostic = f"MomentumSpike | {', '.join(parts)}"
             return None
 
         _, contract, entry_price, ema10, base_px, move_pct, req_pct, base_src = best_choice

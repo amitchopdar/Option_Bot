@@ -86,6 +86,7 @@ class RiskConfig:
     lots_by_underlying: Dict[str, int] = field(
         default_factory=lambda: {"NIFTY": 4, "SENSEX": 6, "BANKNIFTY": 6}
     )
+    min_margin_buffer_inr: float = 1_000.0
     max_daily_loss_inr: float = 5_000.0
     max_open_positions: int = 3
     max_trades_per_day: int = 60
@@ -98,7 +99,7 @@ class StrategyConfig:
     exit_mode: str = "INR_PROFIT_STAIRCASE"  # INR_PROFIT_STAIRCASE | CHANDELIER
     expiry_filter_enabled: bool = True
     spot_strike_range_by_underlying: Dict[str, float] = field(
-        default_factory=lambda: {"NIFTY": 200.0, "SENSEX": 500.0, "BANKNIFTY": 500.0}
+        default_factory=lambda: {"NIFTY": 200.0, "SENSEX": 1200.0, "BANKNIFTY": 1100.0}
     )
     spike_window_seconds: int = 60
     spike_base_min_price: float = 20.0
@@ -117,7 +118,7 @@ class StrategyConfig:
     profit_ema20_switch_inr: float = 5_000.0
     candidate_strike_offsets: tuple[int, ...] = (0, -1)  # 0=ATM, -1=1-step ITM (used in STAGE2_MA)
     strike_offset_steps: int = 0
-    chain_strikes_each_side: int = 8
+    chain_strikes_each_side: int = 13
     min_option_oi: int = 50_000
     min_option_volume: int = 5_000
     max_bid_ask_spread_pct: float = 2.5
@@ -139,7 +140,9 @@ class StrategyConfig:
     chandelier_tighten_max_pts: float = 40.0
     chandelier_mult_tight: float = 1.2
     partial_tp_trigger_pct: float = 100.0
-    partial_tp_book_pct: float = 70.0
+    partial_tp_book_pct: float = 50.0
+    partial_tp2_trigger_pct: float = 120.0
+    partial_tp2_book_pct: float = 50.0
     hard_tp_pct: float = 0.0
     exit_ema10_mode: str = "OFF"  # OFF | PRE_TRAILING | ALWAYS
     stage1_bias_mode: str = "DUAL"  # DUAL (arm/eval both CE & PE) | STRICT (Stage 1 single-side lock)
@@ -324,7 +327,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         except (json.JSONDecodeError, ValueError, TypeError):
             pass
 
-    spot_ranges = {"NIFTY": 200.0, "SENSEX": 500.0, "BANKNIFTY": 500.0}
+    spot_ranges = {"NIFTY": 200.0, "SENSEX": 1200.0, "BANKNIFTY": 1100.0}
     ranges_override_raw = merged.get("SPOT_STRIKE_RANGE_BY_UNDERLYING", "").strip()
     if ranges_override_raw:
         try:
@@ -346,6 +349,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
     risk = RiskConfig(
         lots_per_trade=max(1, get_int("LOTS_PER_TRADE", 4)),
         lots_by_underlying=lots_by_underlying,
+        min_margin_buffer_inr=max(0.0, get_float("MIN_MARGIN_BUFFER_INR", 1_000.0)),
         max_daily_loss_inr=get_float("MAX_DAILY_LOSS_INR", 5_000.0),
         max_open_positions=max(1, get_int("MAX_OPEN_POSITIONS", 3)),
         max_trades_per_day=get_int("MAX_TRADES_PER_DAY", 60),
@@ -374,7 +378,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         profit_ema20_switch_inr=get_float("PROFIT_EMA20_SWITCH_INR", 5_000.0),
         candidate_strike_offsets=candidate_offsets,
         strike_offset_steps=get_int("STRIKE_OFFSET_STEPS", 0),
-        chain_strikes_each_side=get_int("CHAIN_STRIKES_EACH_SIDE", 8),
+        chain_strikes_each_side=get_int("CHAIN_STRIKES_EACH_SIDE", 13),
         min_option_oi=get_int("MIN_OPTION_OI", 50_000),
         min_option_volume=get_int("MIN_OPTION_VOLUME", 5_000),
         max_bid_ask_spread_pct=get_float("MAX_BID_ASK_SPREAD_PCT", 2.5),
@@ -396,7 +400,9 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         chandelier_tighten_max_pts=max(0.0, get_float("CHANDELIER_TIGHTEN_MAX_PTS", 40.0)),
         chandelier_mult_tight=get_float("CHANDELIER_MULT_TIGHT", 1.2),
         partial_tp_trigger_pct=get_float("PARTIAL_TP_TRIGGER_PCT", 100.0),
-        partial_tp_book_pct=get_float("PARTIAL_TP_BOOK_PCT", 70.0),
+        partial_tp_book_pct=get_float("PARTIAL_TP_BOOK_PCT", 50.0),
+        partial_tp2_trigger_pct=get_float("PARTIAL_TP2_TRIGGER_PCT", 120.0),
+        partial_tp2_book_pct=get_float("PARTIAL_TP2_BOOK_PCT", 50.0),
         hard_tp_pct=max(0.0, get_float("HARD_TP_PCT", 0.0)),
         exit_ema10_mode=exit_ema10_mode,
         stage1_bias_mode=stage1_bias_mode,

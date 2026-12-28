@@ -124,10 +124,13 @@ class RiskManager:
             qty = max_freeze_lots * lot_size
 
         total_cost = entry * qty
-        if available_margin < total_cost:
+        margin_buf = max(0.0, self._cfg.min_margin_buffer_inr)
+        required_margin = total_cost + margin_buf
+        if available_margin < required_margin:
             return (
                 0,
-                f"Order cost (INR {total_cost:.0f}) exceeds available margin (INR {available_margin:.0f})",
+                f"Order cost + INR {margin_buf:.0f} buffer (INR {required_margin:.0f}) "
+                f"exceeds available margin (INR {available_margin:.0f})",
             )
 
         return qty, "OK"

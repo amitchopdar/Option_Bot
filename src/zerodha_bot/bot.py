@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time as time_mod
 from dataclasses import dataclass
@@ -566,8 +567,12 @@ class TradingBot:
         for symbol in self._cfg.underlyings:
             spec = self._cfg.underlying_specs[symbol]
             try:
+                spot_range = self._cfg.strategy.spot_strike_range_by_underlying.get(symbol, 0.0)
+                strikes_needed = self._cfg.strategy.chain_strikes_each_side
+                if spot_range > 0 and spec.strike_step > 0:
+                    strikes_needed = max(strikes_needed, int(math.ceil(spot_range / spec.strike_step)) + 1)
                 snapshot = self._broker.get_weekly_option_chain(
-                    spec, strikes_each_side=self._cfg.strategy.chain_strikes_each_side
+                    spec, strikes_each_side=strikes_needed
                 )
                 scanned += 1
                 metrics = self._analyzer.compute_metrics(snapshot)
@@ -658,26 +663,35 @@ class TradingBot:
                             f"Net PnL: INR {pos.realized_pnl:.2f} | Charges: INR {pos.charges:.2f}",
                         )
                     else:
-                        tp1_qty = self._strategy.check_partial_tp(pos, ltp)
-                        if tp1_qty:
-                            tp1_ord, net_tp1 = self._execution.partial_close_position(
-                                pos, tp1_qty, ltp, "TP1_PARTIAL_BOOK", now=now
+                        for tp_stage, tp_label, tp_fn in (
+                            (1, "TP1", self._strategy.check_partial_tp),
+                            (2, "TP2", self._strategy.check_partial_tp2),
+                        ):
+                            tp_qty = tp_fn(pos, ltp)
+                            if not tp_qty:
+                                continue
+                            tp_ord, net_tp = self._execution.partial_close_position(
+                                pos, tp_qty, ltp, f"{tp_label}_PARTIAL_BOOK", now=now
                             )
-                            pos.partial_profit_booked = True
-                            self._storage.log_order(tp1_ord, self._cfg.mode.value)
+                            if tp_stage == 1:
+                                pos.partial_profit_booked = True
+                            else:
+                                pos.tp2_profit_booked = True
+                            self._storage.log_order(tp_ord, self._cfg.mode.value)
                             self._log.info(
-                                "TP1 PARTIAL [%s] SELL %d %s @ %.2f | RemQty=%d | PartialNet=INR %.2f",
+                                "%s PARTIAL [%s] SELL %d %s @ %.2f | RemQty=%d | PartialNet=INR %.2f",
+                                tp_label,
                                 pos.underlying,
-                                tp1_qty,
+                                tp_qty,
                                 pos.tradingsymbol,
-                                tp1_ord.average_price,
+                                tp_ord.average_price,
                                 pos.quantity,
-                                net_tp1,
+                                net_tp,
                             )
                             self._notifier.send(
-                                f"TP1 PARTIAL {pos.underlying}",
-                                f"Booked {tp1_qty} {pos.tradingsymbol} @ {tp1_ord.average_price:.2f}\n"
-                                f"Remaining Qty: {pos.quantity} | Net: INR {net_tp1:.2f}",
+                                f"{tp_label} PARTIAL {pos.underlying}",
+                                f"Booked {tp_qty} {pos.tradingsymbol} @ {tp_ord.average_price:.2f}\n"
+                                f"Remaining Qty: {pos.quantity} | Net: INR {net_tp:.2f}",
                             )
 
                         ob_engine = self._ob_engines.get(symbol)

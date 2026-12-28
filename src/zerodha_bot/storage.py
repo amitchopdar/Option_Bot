@@ -116,6 +116,7 @@ class BotStorage:
                     lot_size INTEGER NOT NULL,
                     initial_quantity INTEGER NOT NULL DEFAULT 0,
                     partial_profit_booked INTEGER NOT NULL DEFAULT 0,
+                    tp2_profit_booked INTEGER NOT NULL DEFAULT 0,
                     partial_realized_pnl REAL NOT NULL DEFAULT 0.0,
                     entry_price REAL NOT NULL,
                     current_price REAL NOT NULL,
@@ -144,6 +145,7 @@ class BotStorage:
             migrations = {
                 "initial_quantity": "ALTER TABLE positions ADD COLUMN initial_quantity INTEGER NOT NULL DEFAULT 0;",
                 "partial_profit_booked": "ALTER TABLE positions ADD COLUMN partial_profit_booked INTEGER NOT NULL DEFAULT 0;",
+                "tp2_profit_booked": "ALTER TABLE positions ADD COLUMN tp2_profit_booked INTEGER NOT NULL DEFAULT 0;",
                 "partial_realized_pnl": "ALTER TABLE positions ADD COLUMN partial_realized_pnl REAL NOT NULL DEFAULT 0.0;",
             }
             for col, ddl in migrations.items():
@@ -294,11 +296,11 @@ class BotStorage:
                 INSERT OR REPLACE INTO positions (
                     position_id, underlying, tradingsymbol, exchange, expiry,
                     strike, option_type, quantity, lot_size,
-                    initial_quantity, partial_profit_booked, partial_realized_pnl,
+                    initial_quantity, partial_profit_booked, tp2_profit_booked, partial_realized_pnl,
                     entry_price, current_price, stop_loss, target, highest_price, trailing_active,
                     broker_sl_order_id, opened_at, entry_order_id, reason, closed_at,
                     exit_price, exit_reason, realized_pnl, charges, mode
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pos.position_id,
@@ -312,6 +314,7 @@ class BotStorage:
                     pos.lot_size,
                     pos.initial_quantity or pos.quantity,
                     1 if pos.partial_profit_booked else 0,
+                    1 if pos.tp2_profit_booked else 0,
                     pos.partial_realized_pnl,
                     pos.entry_price,
                     pos.current_price,
@@ -392,6 +395,7 @@ class BotStorage:
             lot_size=int(row["lot_size"]),
             initial_quantity=int(row["initial_quantity"]) if row["initial_quantity"] else int(row["quantity"]),
             partial_profit_booked=bool(row["partial_profit_booked"]),
+            tp2_profit_booked=bool(row["tp2_profit_booked"]),
             partial_realized_pnl=float(row["partial_realized_pnl"]),
             entry_price=float(row["entry_price"]),
             current_price=float(row["current_price"]),

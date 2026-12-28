@@ -255,6 +255,7 @@ class Position:
     entry_order_id: str
     initial_quantity: int = 0
     partial_profit_booked: bool = False
+    tp2_profit_booked: bool = False
     partial_realized_pnl: float = 0.0
     broker_sl_order_id: Optional[str] = None
     reason: str = ""

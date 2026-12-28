@@ -285,7 +285,7 @@ def test_precalculated_armed_triggers_and_instant_ws_execution(tmp_path: Path) -
     from zerodha_bot.bot import TradingBot
     from zerodha_bot.config import BotConfig, VolumetricOBConfig
     from zerodha_bot.kite_adapter import BrokerClient
-    from zerodha_bot.models import BotMode, OrderRequest, OrderResult, OrderStatus, OrderType, Side
+    from zerodha_bot.models import BotMode, OrderRequest, OrderResult, OrderStatus, OrderType, Side, Side
     from zerodha_bot.ws_feed import LiveTick
 
     class _MockWSBroker(BrokerClient):
@@ -666,8 +666,17 @@ def test_expiry_filter_and_spot_range_spike_candidates() -> None:
     assert cfg.risk.lots_by_underlying == {"NIFTY": 4, "SENSEX": 6, "BANKNIFTY": 6}
     assert cfg.strategy.entry_mode == "MOMENTUM_SPIKE"
     assert cfg.strategy.exit_mode == "INR_PROFIT_STAIRCASE"
+    assert cfg.strategy.chain_strikes_each_side == 13
+    assert cfg.strategy.spot_strike_range_by_underlying == {
+        "NIFTY": 200.0,
+        "SENSEX": 1200.0,
+        "BANKNIFTY": 1100.0,
+    }
+    assert cfg.risk.min_margin_buffer_inr == 1_000.0
     assert cfg.strategy.partial_tp_trigger_pct == 100.0
-    assert cfg.strategy.partial_tp_book_pct == 70.0
+    assert cfg.strategy.partial_tp_book_pct == 50.0
+    assert cfg.strategy.partial_tp2_trigger_pct == 120.0
+    assert cfg.strategy.partial_tp2_book_pct == 50.0
 
     # Expiry day, Expiry - 1 day, and Friday -> Monday expiry
     assert is_expiry_or_minus_one_day(date(2026, 12, 29), date(2026, 12, 29)) is True
@@ -718,6 +727,17 @@ def test_expiry_filter_and_spot_range_spike_candidates() -> None:
         (24550.0, OptionType.CE),
         (24150.0, OptionType.PE),
     }
+
+    # SENSEX (±1200) and BANKNIFTY (±1100) ranges
+    sx_calls = {81200.0: _q(81200.0, OptionType.CE, 40.0), 81300.0: _q(81300.0, OptionType.CE, 35.0)}
+    sx_snap = OptionChainSnapshot("SENSEX", 80000.0, 80020.0, date(2026, 12, 29), 80000.0, datetime(2026, 12, 28, 10, 0), calls=sx_calls, puts={})
+    sx_sel = OptionChainAnalyzer().select_spot_range_spike_candidates(sx_snap, DEFAULT_UNDERLYINGS["SENSEX"], cfg.strategy)
+    assert [q.strike for q in sx_sel] == [81200.0]
+
+    bn_puts = {50900.0: _q(50900.0, OptionType.PE, 45.0), 50800.0: _q(50800.0, OptionType.PE, 35.0)}
+    bn_snap = OptionChainSnapshot("BANKNIFTY", 52000.0, 52030.0, date(2026, 12, 29), 52000.0, datetime(2026, 12, 28, 10, 0), calls={}, puts=bn_puts)
+    bn_sel = OptionChainAnalyzer().select_spot_range_spike_candidates(bn_snap, DEFAULT_UNDERLYINGS["BANKNIFTY"], cfg.strategy)
+    assert [q.strike for q in bn_sel] == [50900.0]
 
 
 def test_rolling_1m_spike_tiers_and_entry_above_ema10() -> None:
@@ -832,12 +852,17 @@ def test_inr_profit_staircase_20ema_and_70pct_partial_tp() -> None:
     assert strat.check_exit(pos, 72.0, bars_20_high) is None
     assert pos.stop_loss == 66.0
 
-    # At +100% (100.0): book ceil(4 * 0.70) = 3 lots (195 of 260), leaving 1 lot (65)
-    assert strat.check_partial_tp(pos, 100.0) == 195
-    pos.quantity = 65
+    # At +100% (100.0): TP1 books ceil(4 * 0.50) = 2 lots (130 of 260), leaving 2 lots (130)
+    assert strat.check_partial_tp(pos, 100.0) == 130
+    pos.quantity = 130
     pos.partial_profit_booked = True
 
-    # Verify SENSEX/BANKNIFTY 6-lot rounding: ceil(6 * 0.70) = 5 lots!
+    # At +120% (110.0): TP2 books ceil(2 * 0.50) = 1 lot (65 of 130), leaving 1 lot (65)
+    assert strat.check_partial_tp2(pos, 110.0) == 65
+    pos.quantity = 65
+    pos.tp2_profit_booked = True
+
+    # Verify SENSEX/BANKNIFTY 6-lot two-stage rounding: ceil(6*0.5)=3 lots @ +100%, ceil(3*0.5)=2 lots @ +120%, leaving 1 lot!
     pos_bn = Position(
         position_id="POS-BN",
         underlying="BANKNIFTY",
@@ -858,7 +883,10 @@ def test_inr_profit_staircase_20ema_and_70pct_partial_tp() -> None:
         opened_at=datetime(2026, 12, 28, 10, 0),
         entry_order_id="ORD-BN",
     )
-    assert strat.check_partial_tp(pos_bn, 100.0) == 150  # 5 lots of 30
+    assert strat.check_partial_tp(pos_bn, 100.0) == 90  # 3 lots of 30 booked, 3 remain
+    pos_bn.quantity = 90
+    pos_bn.partial_profit_booked = True
+    assert strat.check_partial_tp2(pos_bn, 110.0) == 60  # 2 lots of 30 booked, 1 lot (30) remains!
 
     # Remaining 1 NIFTY lot keeps max(locked SL, 20 EMA) without ever moving SL down
     assert strat.check_exit(pos, 95.0, _make_bars_from_closes([60.0] * 25)) is None
@@ -872,7 +900,7 @@ def test_bot_expiry_filter_and_multi_index_margin_gate(tmp_path: Path) -> None:
     from zerodha_bot.bot import TradingBot
     from zerodha_bot.config import BotConfig, RiskConfig
     from zerodha_bot.kite_adapter import BrokerClient
-    from zerodha_bot.models import BotMode, OrderRequest, OrderResult, OrderStatus, OrderType
+    from zerodha_bot.models import BotMode, OrderRequest, OrderResult, OrderStatus, OrderType, Side
 
     class _MultiExpiryBroker(BrokerClient):
         def __init__(self, margin: float) -> None:
@@ -885,6 +913,8 @@ def test_bot_expiry_filter_and_multi_index_margin_gate(tmp_path: Path) -> None:
             }
             self.ltp_ce = {"NIFTY": 60.0, "SENSEX": 60.0, "BANKNIFTY": 60.0}
             self.orders: list[OrderRequest] = []
+            self.modified_qtys: list[tuple[str, int]] = []
+            self.strikes_requested: dict[str, int] = {}
 
         def validate_session(self) -> bool:
             return True
@@ -894,6 +924,7 @@ def test_bot_expiry_filter_and_multi_index_margin_gate(tmp_path: Path) -> None:
 
         def get_weekly_option_chain(self, spec, strikes_each_side: int = 8) -> OptionChainSnapshot:
             sym = spec.symbol
+            self.strikes_requested[sym] = strikes_each_side
             s = self.spot[sym]
             ltp = self.ltp_ce[sym]
             tok = {"NIFTY": 1001, "SENSEX": 2001, "BANKNIFTY": 3001}[sym]
@@ -926,9 +957,13 @@ def test_bot_expiry_filter_and_multi_index_margin_gate(tmp_path: Path) -> None:
             oid = f"ORD-{len(self.orders)}"
             if request.order_type in (OrderType.SL, OrderType.SLM):
                 return OrderResult(oid, OrderStatus.OPEN, request.tradingsymbol, request.side, request.order_type, request.quantity, request.trigger_price, datetime.now(), request.tag)
-            return OrderResult(oid, OrderStatus.COMPLETE, request.tradingsymbol, request.side, request.order_type, request.quantity, 78.0, datetime.now(), request.tag)
+            sym = "NIFTY" if request.tradingsymbol.startswith("NIFTY") else "SENSEX"
+            px = self.ltp_ce[sym] if request.side == Side.SELL else 78.0
+            return OrderResult(oid, OrderStatus.COMPLETE, request.tradingsymbol, request.side, request.order_type, request.quantity, px, datetime.now(), request.tag)
 
         def modify_order(self, order_id: str, trigger_price: float = 0.0, price: float = 0.0, quantity: int = 0) -> bool:
+            if quantity > 0:
+                self.modified_qtys.append((order_id, quantity))
             return True
 
         def cancel_order(self, order_id: str) -> bool:
@@ -941,12 +976,11 @@ def test_bot_expiry_filter_and_multi_index_margin_gate(tmp_path: Path) -> None:
             return None
 
         def get_net_positions(self) -> dict[str, int]:
-            return {}
+            return {sym: 100 for sym in ("NIFTYDEC24350CE", "SENSEXDEC80000CE")}
 
         def get_available_margin(self) -> float:
             return self.margin
 
-    # Margin 25,000 covers NIFTY (4*65*78 = 20,280) AND SENSEX (6*20*78 = 9,360)? Only NIFTY fits if deducted!
     # Give margin = 50,000 so BOTH NIFTY and SENSEX (expiring/exp-1) open 1 position each; BANKNIFTY skipped by expiry!
     broker = _MultiExpiryBroker(margin=50_000.0)
     cfg = BotConfig(
@@ -963,6 +997,7 @@ def test_bot_expiry_filter_and_multi_index_margin_gate(tmp_path: Path) -> None:
         t1 = datetime(2026, 12, 28, 10, 1, 0)
         r0 = bot.run_cycle(override_now=t0)
         assert r0.orders_opened == 0
+        assert broker.strikes_requested == {"NIFTY": 13, "SENSEX": 13, "BANKNIFTY": 13}
 
         # +30% jump on 60 base -> 78 on all 3; only NIFTY & SENSEX pass expiry filter and both open 1 each!
         broker.ltp_ce = {"NIFTY": 78.0, "SENSEX": 78.0, "BANKNIFTY": 78.0}
@@ -975,11 +1010,24 @@ def test_bot_expiry_filter_and_multi_index_margin_gate(tmp_path: Path) -> None:
         sl_orders = [o for o in broker.orders if o.order_type == OrderType.SL]
         assert len(entry_orders) == 2 and len(sl_orders) == 2
         assert all(s.trigger_price == 60.0 for s in sl_orders)
+
+        # At +100% (156.0): TP1 books ceil(4*0.5)=2 NIFTY lots (rem 130) and ceil(6*0.5)=3 SENSEX lots (rem 60)
+        broker.ltp_ce = {"NIFTY": 156.0, "SENSEX": 156.0, "BANKNIFTY": 60.0}
+        bot.run_cycle(override_now=datetime(2026, 12, 28, 10, 2, 0))
+        qty_by_sym = {p.underlying: p.quantity for p in bot.open_positions}
+        assert qty_by_sym == {"NIFTY": 130, "SENSEX": 60}
+
+        # At +120% (171.6): TP2 books ceil(2*0.5)=1 NIFTY lot (rem 65=1 lot) and ceil(3*0.5)=2 SENSEX lots (rem 20=1 lot)
+        broker.ltp_ce = {"NIFTY": 171.6, "SENSEX": 171.6, "BANKNIFTY": 60.0}
+        bot.run_cycle(override_now=datetime(2026, 12, 28, 10, 3, 0))
+        qty_by_sym_after = {p.underlying: p.quantity for p in bot.open_positions}
+        assert qty_by_sym_after == {"NIFTY": 65, "SENSEX": 20}
+        assert [q for _, q in broker.modified_qtys[-2:]] == [65, 20]
     finally:
         bot.close()
 
-    # Insufficient margin blocks entry cleanly
-    low_broker = _MultiExpiryBroker(margin=5_000.0)
+    # Available margin < entry*qty + 1000 buffer blocks entry cleanly (260*78=20,280; 21,000 < 21,280!)
+    low_broker = _MultiExpiryBroker(margin=21_000.0)
     bot_low = TradingBot(
         BotConfig(
             mode=BotMode.LIVE,

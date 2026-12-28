@@ -935,32 +935,53 @@ class OptionBuyingStrategy:
 
         return None
 
-    def check_partial_tp(self, position: Position, current_ltp: float) -> Optional[int]:
-        """
-        Return partial sell quantity for multi-lot (>= 2 lots) TP1 profit booking,
-        leaving at least 1 runner lot to trail with Chandelier Trail.
-        """
+    @staticmethod
+    def _calc_partial_sell_qty(
+        position: Position,
+        current_ltp: float,
+        trigger_pct: float,
+        book_pct: float,
+    ) -> Optional[int]:
+        """Compute rounded-up lot sell quantity for a partial TP stage, leaving >= 1 lot."""
         if (
-            position.partial_profit_booked
-            or self._cfg.partial_tp_trigger_pct <= 0
+            trigger_pct <= 0
             or position.entry_price <= 0
             or position.lot_size <= 0
             or position.quantity < position.lot_size * 2
         ):
             return None
         cur_gain_pct = ((current_ltp - position.entry_price) / position.entry_price) * 100.0
-        if cur_gain_pct < self._cfg.partial_tp_trigger_pct:
+        if cur_gain_pct < trigger_pct:
             return None
         total_lots = position.quantity // position.lot_size
         if total_lots < 2:
             return None
-        if self._cfg.partial_tp_book_pct > 0:
-            target_lots = math.ceil(total_lots * (self._cfg.partial_tp_book_pct / 100.0))
-        else:
-            target_lots = total_lots // 2
+        target_lots = math.ceil(total_lots * (book_pct / 100.0)) if book_pct > 0 else (total_lots // 2)
         book_lots = min(total_lots - 1, max(1, target_lots))
         sell_qty = book_lots * position.lot_size
         return sell_qty if sell_qty > 0 else None
+
+    def check_partial_tp(self, position: Position, current_ltp: float) -> Optional[int]:
+        """Return partial sell qty for TP1 (e.g., ceil(lots * 50%) at +100%)."""
+        if position.partial_profit_booked:
+            return None
+        return self._calc_partial_sell_qty(
+            position,
+            current_ltp,
+            self._cfg.partial_tp_trigger_pct,
+            self._cfg.partial_tp_book_pct,
+        )
+
+    def check_partial_tp2(self, position: Position, current_ltp: float) -> Optional[int]:
+        """Return partial sell qty for TP2 (e.g., ceil(remaining_lots * 50%) at +120%)."""
+        if not position.partial_profit_booked or position.tp2_profit_booked:
+            return None
+        return self._calc_partial_sell_qty(
+            position,
+            current_ltp,
+            self._cfg.partial_tp2_trigger_pct,
+            self._cfg.partial_tp2_book_pct,
+        )
 
     def evaluate_ob_position_management(
         self,

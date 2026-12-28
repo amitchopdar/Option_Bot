@@ -203,6 +203,7 @@ class KiteConnectClient(BrokerClient):
         ws_feed: Optional[KiteWebSocketFeed] = None,
         retry_attempts: int = 3,
         retry_base_delay_sec: float = 0.3,
+        market_protection: Optional[int] = -1,
     ) -> None:
         if kite_instance is not None:
             self._kite = kite_instance
@@ -231,6 +232,7 @@ class KiteConnectClient(BrokerClient):
         self._last_hist_call_ts = 0.0
         self._retry_attempts = max(1, retry_attempts)
         self._retry_base_delay = retry_base_delay_sec
+        self._market_protection = market_protection
         self._symbol_token_map: Dict[str, int] = {}
 
         self._ws: Optional[KiteWebSocketFeed] = ws_feed
@@ -729,22 +731,28 @@ class KiteConnectClient(BrokerClient):
         return float(resp[key]["last_price"])
 
     def place_order(self, request: OrderRequest) -> OrderResult:
-        order_id = str(
-            self._kite.place_order(
-                variety="regular",
-                exchange=request.exchange,
-                tradingsymbol=request.tradingsymbol,
-                transaction_type=request.side.value,
-                quantity=request.quantity,
-                product=request.product.value,
-                order_type=request.order_type.value,
-                price=round_to_tick(request.price) if request.price > 0 else None,
-                trigger_price=round_to_tick(request.trigger_price)
-                if request.trigger_price > 0
-                else None,
-                tag=request.tag[:20],
-            )
-        )
+        order_kwargs: Dict[str, Any] = {
+            "variety": "regular",
+            "exchange": request.exchange,
+            "tradingsymbol": request.tradingsymbol,
+            "transaction_type": request.side.value,
+            "quantity": request.quantity,
+            "product": request.product.value,
+            "order_type": request.order_type.value,
+            "price": round_to_tick(request.price) if request.price > 0 else None,
+            "trigger_price": round_to_tick(request.trigger_price)
+            if request.trigger_price > 0
+            else None,
+            "tag": request.tag[:20],
+        }
+        if request.order_type in (OrderType.MARKET, OrderType.SLM) and self._market_protection is not None:
+            order_kwargs["market_protection"] = self._market_protection
+
+        try:
+            order_id = str(self._kite.place_order(**order_kwargs))
+        except TypeError:
+            order_kwargs.pop("market_protection", None)
+            order_id = str(self._kite.place_order(**order_kwargs))
         res = self.get_order_status(order_id)
         if res is not None:
             return res

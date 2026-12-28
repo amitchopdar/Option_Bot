@@ -141,6 +141,20 @@ def test_kite_adapter_resolves_futures_weekly_chain_and_caches_1m_warmup(tmp_pat
     )
     assert res.order_id == "KITE-ORDER-999"
     assert res.average_price == 120.25
+    assert "market_protection" not in fake.placed_orders[-1]
+
+    mkt_res = client.place_order(
+        OrderRequest(
+            tradingsymbol="NIFTY26DEC24350CE",
+            exchange="NFO",
+            side=Side.BUY,
+            quantity=65,
+            product=ProductType.NRML,
+            order_type=OrderType.MARKET,
+        )
+    )
+    assert mkt_res.order_id == "KITE-ORDER-999"
+    assert fake.placed_orders[-1]["market_protection"] == -1
 
 
 def test_end_to_end_simulated_bot_cycle_and_eod_square_off(tmp_path: Path) -> None:

@@ -94,24 +94,15 @@ class OptionBuyingStrategy:
         using_live: bool,
     ) -> Tuple[Optional[float], str]:
         """
-        Look up price ~1 minute (`spike_window_seconds`) ago from live rolling samples,
-        falling back cleanly to closed 1m bars on startup/tests.
+        Return the lowest sampled price in the trailing `spike_window_seconds` (60s) window
+        from live rolling samples, falling back cleanly to closed 1m bars on startup/tests.
         """
         buf = self._rolling_prices.get(instrument_token)
         if buf:
-            target_ts = now - timedelta(seconds=self._cfg.spike_window_seconds)
-            min_ts = target_ts - timedelta(seconds=20)
-            max_ts = target_ts + timedelta(seconds=15)
-            best_px: Optional[float] = None
-            best_diff = float("inf")
-            for ts, px in buf:
-                if min_ts <= ts <= max_ts:
-                    diff = abs((ts - target_ts).total_seconds())
-                    if diff < best_diff:
-                        best_diff = diff
-                        best_px = px
-            if best_px is not None:
-                return best_px, "rolling_60s"
+            window_start = now - timedelta(seconds=self._cfg.spike_window_seconds)
+            window_prices = [px for ts, px in buf if window_start <= ts < now]
+            if window_prices:
+                return min(window_prices), "rolling_low_60s"
 
         if using_live and len(option_bars_1m) >= 1:
             return float(option_bars_1m[-1].close), "prev_1m_bar"
@@ -129,8 +120,8 @@ class OptionBuyingStrategy:
         live_ltp_by_token: Optional[Dict[int, float]] = None,
     ) -> Optional[TradeSignal]:
         """
-        Scan CE & PE options within spot strike range whose 1m-ago base price was `20-80`,
-        triggering Market entry if rolling 1m gain hits tiered % (50/40/30%) and price > 10 EMA.
+        Scan CE & PE options within spot strike range whose rolling 1m low base price was `20-80`,
+        triggering Market entry if gain from the 1m rolling low hits tiered % (50/40/30%) and price > 10 EMA.
         """
         eval_now = now or snapshot.timestamp
         if not candidates:

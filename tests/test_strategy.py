@@ -800,6 +800,38 @@ def test_rolling_1m_spike_tiers_and_entry_above_ema10() -> None:
     assert strat.evaluate_momentum_spike(spec, snap, [q_pe], {201: bars_high_ema}, now=t1, live_ltp_by_token={201: 78.0}) is None
     assert "<=EMA10" in strat.last_diagnostic
 
+    # Rolling 60s LOW test: option starts at 35.0 (t0), dips to 32.2 (t0+30s), spikes to 45.5 (t0+54s).
+    # Point-to-point vs 35.0 would be only +30% (<40%), but vs rolling 60s low 32.2 it is +41.3% (>=40%) -> triggers!
+    bars_dip = _make_bars_from_closes([33.0] * 15, start_dt=t0 - timedelta(minutes=15))
+    q_dip = _quote(301, 24400.0, OptionType.CE, 45.5)
+    strat.record_option_price(301, t0, 35.0)
+    strat.record_option_price(301, t0 + timedelta(seconds=30), 32.2)
+    strat.record_option_price(301, t0 + timedelta(seconds=54), 45.5)
+    sig_dip = strat.evaluate_momentum_spike(
+        spec,
+        snap,
+        [q_dip],
+        {301: bars_dip},
+        now=t0 + timedelta(seconds=54),
+        live_ltp_by_token={301: 45.5},
+    )
+    assert sig_dip is not None
+    assert sig_dip.metadata["base_price_1m"] == 32.2
+    assert sig_dip.metadata["base_source"] == "rolling_low_60s"
+    assert sig_dip.metadata["move_pct"] >= 40.0
+
+    # Samples older than 60s (e.g. 20.0 at t0 - 70s relative to evaluation) are excluded from the rolling 60s low
+    sig_stale_excl = strat.evaluate_momentum_spike(
+        spec,
+        snap,
+        [_quote(301, 24400.0, OptionType.CE, 42.0)],
+        {301: bars_dip},
+        now=t0 + timedelta(seconds=95),  # window is [t0+35s, t0+95s): only (t0+54s, 45.5) is in window -> bleed down
+        live_ltp_by_token={301: 42.0},
+    )
+    assert sig_stale_excl is None
+    assert "-7.7%" in strat.last_diagnostic
+
 
 def test_inr_profit_staircase_20ema_and_70pct_partial_tp() -> None:
     from zerodha_bot.execution import estimate_zerodha_option_charges

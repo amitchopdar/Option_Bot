@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import List, Optional
 
 from .config import StrategyConfig, UnderlyingSpec
 from .models import ChainMetrics, OptionChainSnapshot, OptionQuote, OptionType
+
+
+def is_expiry_or_minus_one_day(today: date, expiry: date) -> bool:
+    """Return True if `today` is the contract's expiry day or 1 trading day before expiry."""
+    days_left = (expiry - today).days
+    if days_left in (0, 1):
+        return True
+    # Friday before a Monday expiry (e.g., Tuesday holiday shifted expiry to Monday)
+    if today.weekday() == 4 and days_left == 3:
+        return True
+    return False
 
 
 class OptionChainAnalyzer:
@@ -128,3 +140,32 @@ class OptionChainAnalyzer:
         """Return the highest-priority liquid contract (ATM first, then OTM steps)."""
         candidates = self.select_candidate_contracts(snapshot, spec, option_type, cfg)
         return candidates[0] if candidates else None
+
+    def select_spot_range_spike_candidates(
+        self,
+        snapshot: OptionChainSnapshot,
+        spec: UnderlyingSpec,
+        cfg: StrategyConfig,
+    ) -> List[OptionQuote]:
+        """
+        Return liquid CE & PE quotes within `±spot_range` of spot whose current LTP
+        could have spiked from a `spike_base_min_price..spike_base_max_price` (20-80) base.
+        """
+        max_dist = cfg.spot_strike_range_by_underlying.get(
+            spec.symbol, 200.0 if spec.strike_step <= 50 else 500.0
+        )
+        max_spiked_ltp = cfg.spike_base_max_price * 2.0
+        candidates: List[OptionQuote] = []
+        for quote in list(snapshot.calls.values()) + list(snapshot.puts.values()):
+            if abs(quote.strike - snapshot.spot_price) > max_dist:
+                continue
+            if quote.ltp < cfg.spike_base_min_price or quote.ltp > max_spiked_ltp:
+                continue
+            if quote.oi < cfg.min_option_oi or quote.volume < cfg.min_option_volume:
+                continue
+            if quote.spread_pct > cfg.max_bid_ask_spread_pct:
+                continue
+            candidates.append(quote)
+
+        candidates.sort(key=lambda q: (abs(q.strike - snapshot.spot_price), q.option_type.value))
+        return candidates

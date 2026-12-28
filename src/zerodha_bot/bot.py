@@ -17,7 +17,7 @@ from .execution import ExecutionEngine
 from .kite_adapter import BrokerClient, KiteConnectClient, SimulatedMarketFeed
 from .models import ArmedTrigger, Bar1m, BotMode, OptionChainSnapshot, OptionType, Position, TradeSignal
 from .notifier import Notifier, NullNotifier, TelegramNotifier
-from .option_chain import OptionChainAnalyzer
+from .option_chain import OptionChainAnalyzer, is_expiry_or_minus_one_day
 from .risk import RiskManager
 from .storage import BotStorage
 from .strategy import OptionBuyingStrategy
@@ -573,21 +573,24 @@ class TradingBot:
                 metrics = self._analyzer.compute_metrics(snapshot)
                 self._storage.log_chain_metrics(metrics, now)
 
-                # Fetch 1m bars for Nearest Futures
+                # Fetch 1m Futures + OB context only when STAGE2_MA entry mode is enabled
                 fut_bars: List[Bar1m] = []
-                if snapshot.futures is not None:
-                    fut_bars = self._broker.get_1m_bars(
-                        snapshot.futures.instrument_token,
-                        snapshot.futures.exchange,
-                        snapshot.futures.tradingsymbol,
-                        lookback_bars=240,
-                    )
-                    self._storage.upsert_candles_1m(
-                        snapshot.futures.tradingsymbol,
-                        snapshot.futures.exchange,
-                        "FUTURES",
-                        fut_bars[-5:],
-                    )
+                ob_context: Optional[Dict[str, Any]] = None
+                is_spike_mode = self._cfg.strategy.entry_mode.upper() == "MOMENTUM_SPIKE"
+                if not is_spike_mode:
+                    if snapshot.futures is not None:
+                        fut_bars = self._broker.get_1m_bars(
+                            snapshot.futures.instrument_token,
+                            snapshot.futures.exchange,
+                            snapshot.futures.tradingsymbol,
+                            lookback_bars=240,
+                        )
+                        self._storage.upsert_candles_1m(
+                            snapshot.futures.tradingsymbol,
+                            snapshot.futures.exchange,
+                            "FUTURES",
+                            fut_bars[-5:],
+                        )
 
                 self._log.info(
                     "[%s] Spot=%.2f Fut=%.2f ATM=%.0f Exp=%s PCR=%.2f MaxPain=%.0f Res=%.0f Sup=%.0f",
@@ -602,9 +605,10 @@ class TradingBot:
                     metrics.support_strike,
                 )
 
-                ob_context = self._refresh_ob_context(
-                    symbol, spec, snapshot, now, is_override_now=(override_now is not None)
-                )
+                if not is_spike_mode:
+                    ob_context = self._refresh_ob_context(
+                        symbol, spec, snapshot, now, is_override_now=(override_now is not None)
+                    )
 
                 # Manage open positions for this underlying first
                 for pos in list(self.open_positions):
@@ -677,7 +681,7 @@ class TradingBot:
                             )
 
                         ob_engine = self._ob_engines.get(symbol)
-                        if ob_engine is not None and ob_context is not None:
+                        if not is_spike_mode and ob_engine is not None and ob_context is not None:
                             try:
                                 is_overnight_chk = (
                                     now.time() >= self._cfg.no_new_entry_after
@@ -714,7 +718,7 @@ class TradingBot:
                                 self._log.warning("OB position management warning (%s): %s", pos.tradingsymbol, exc)
 
                         crossed_breakeven = prev_sl < pos.entry_price <= pos.stop_loss
-                        if pos.stop_loss > prev_sl and (crossed_breakeven or (pos.stop_loss - prev_sl) >= 0.50):
+                        if pos.stop_loss > prev_sl and (crossed_breakeven or (pos.stop_loss - prev_sl) >= 0.25):
                             self._execution.sync_trailing_sl_with_broker(pos, prev_sl)
                             self._notifier.send(
                                 f"TRAILING SL {pos.underlying}",
@@ -731,83 +735,137 @@ class TradingBot:
                         self._armed_triggers.pop(symbol, None)
                     continue
 
-                # Fetch 1m bars for ATM and 1-step ITM candidate strikes
-                option_bars_by_token: Dict[int, Sequence[Bar1m]] = {}
-                forming_opt_vol_by_token: Dict[int, int] = {}
-                live_ltp_by_token: Dict[int, float] = {}
-                for opt_type in (OptionType.CE, OptionType.PE):
-                    candidates = self._analyzer.select_candidate_contracts(
-                        snapshot, spec, opt_type, self._cfg.strategy
+                if (
+                    self._cfg.strategy.expiry_filter_enabled
+                    and not is_expiry_or_minus_one_day(now.date(), snapshot.expiry)
+                ):
+                    with self._trigger_lock:
+                        self._armed_triggers.pop(symbol, None)
+                    if now.second < self._cfg.poll_interval_seconds:
+                        self._log.info(
+                            "[%s] Skipping entry scan (Exp=%s; trading Expiry & Expiry-1 only)",
+                            symbol,
+                            snapshot.expiry.isoformat(),
+                        )
+                    continue
+
+                if is_spike_mode:
+                    candidates = self._analyzer.select_spot_range_spike_candidates(
+                        snapshot, spec, self._cfg.strategy
                     )
+                    option_bars_by_token = {}
+                    live_ltp_by_token = {}
                     for cand in candidates:
                         obars = self._broker.get_1m_bars(
                             cand.instrument_token,
                             cand.exchange,
                             cand.tradingsymbol,
-                            lookback_bars=240,
+                            lookback_bars=60,
                         )
                         option_bars_by_token[cand.instrument_token] = obars
                         self._storage.upsert_candles_1m(
                             cand.tradingsymbol, cand.exchange, "OPTION", obars[-5:]
                         )
-                        opt_form = self._broker.get_forming_1m_bar(cand.instrument_token)
-                        if opt_form is not None:
-                            forming_opt_vol_by_token[cand.instrument_token] = opt_form.volume
                         ws_tick = self._broker.get_fresh_ws_tick(cand.instrument_token)
+                        live_px = (
+                            float(ws_tick.ltp)
+                            if (ws_tick is not None and getattr(ws_tick, "ltp", 0.0) > 0)
+                            else float(cand.ltp)
+                        )
                         if ws_tick is not None and getattr(ws_tick, "ltp", 0.0) > 0:
-                            live_ltp_by_token[cand.instrument_token] = float(ws_tick.ltp)
+                            live_ltp_by_token[cand.instrument_token] = live_px
+                        self._strategy.record_option_price(cand.instrument_token, now, live_px)
 
-                fut_form = (
-                    self._broker.get_forming_1m_bar(snapshot.futures.instrument_token)
-                    if snapshot.futures is not None
-                    else None
-                )
-                forming_fut_vol = fut_form.volume if fut_form is not None else 0
-
-                signal = self._strategy.evaluate(
-                    spec,
-                    fut_bars,
-                    snapshot,
-                    option_bars_by_token,
-                    ob_context=ob_context,
-                    ob_engine=self._ob_engines.get(symbol),
-                    forming_fut_vol=forming_fut_vol,
-                    forming_opt_vol_by_token=forming_opt_vol_by_token,
-                    live_ltp_by_token=live_ltp_by_token,
-                )
-                if self._strategy.last_ob_decision is not None:
-                    self._log.info(
-                        "OB_DECISION %s",
-                        json.dumps(self._strategy.last_ob_decision, sort_keys=True),
+                    signal = self._strategy.evaluate_momentum_spike(
+                        spec,
+                        snapshot,
+                        candidates,
+                        option_bars_by_token,
+                        now=now,
+                        live_ltp_by_token=live_ltp_by_token,
                     )
-                if signal is None:
-                    armed = self._strategy.prepare_armed_triggers(
+                    if signal is None:
+                        if self._strategy.last_diagnostic:
+                            self._log.info("[%s] No signal | %s", symbol, self._strategy.last_diagnostic)
+                        continue
+                else:
+                    # Fetch 1m bars for ATM and 1-step ITM candidate strikes
+                    option_bars_by_token = {}
+                    forming_opt_vol_by_token: Dict[int, int] = {}
+                    live_ltp_by_token = {}
+                    for opt_type in (OptionType.CE, OptionType.PE):
+                        candidates = self._analyzer.select_candidate_contracts(
+                            snapshot, spec, opt_type, self._cfg.strategy
+                        )
+                        for cand in candidates:
+                            obars = self._broker.get_1m_bars(
+                                cand.instrument_token,
+                                cand.exchange,
+                                cand.tradingsymbol,
+                                lookback_bars=240,
+                            )
+                            option_bars_by_token[cand.instrument_token] = obars
+                            self._storage.upsert_candles_1m(
+                                cand.tradingsymbol, cand.exchange, "OPTION", obars[-5:]
+                            )
+                            opt_form = self._broker.get_forming_1m_bar(cand.instrument_token)
+                            if opt_form is not None:
+                                forming_opt_vol_by_token[cand.instrument_token] = opt_form.volume
+                            ws_tick = self._broker.get_fresh_ws_tick(cand.instrument_token)
+                            if ws_tick is not None and getattr(ws_tick, "ltp", 0.0) > 0:
+                                live_ltp_by_token[cand.instrument_token] = float(ws_tick.ltp)
+
+                    fut_form = (
+                        self._broker.get_forming_1m_bar(snapshot.futures.instrument_token)
+                        if snapshot.futures is not None
+                        else None
+                    )
+                    forming_fut_vol = fut_form.volume if fut_form is not None else 0
+
+                    signal = self._strategy.evaluate(
                         spec,
                         fut_bars,
                         snapshot,
                         option_bars_by_token,
                         ob_context=ob_context,
                         ob_engine=self._ob_engines.get(symbol),
-                        now=now,
+                        forming_fut_vol=forming_fut_vol,
+                        forming_opt_vol_by_token=forming_opt_vol_by_token,
+                        live_ltp_by_token=live_ltp_by_token,
                     )
-                    with self._trigger_lock:
-                        if armed:
-                            self._armed_triggers[symbol] = armed
-                        else:
-                            self._armed_triggers.pop(symbol, None)
-                    if armed:
-                        tokens = [t.contract.instrument_token for t in armed]
-                        if snapshot.futures is not None:
-                            tokens.append(snapshot.futures.instrument_token)
-                        self._broker.ensure_ws_subscribed(tokens)
-                        trig_desc = ", ".join(
-                            f"{t.contract.tradingsymbol}>={t.trigger_price:.2f}({t.top_ma_label})"
-                            for t in armed
+                    if self._strategy.last_ob_decision is not None:
+                        self._log.info(
+                            "OB_DECISION %s",
+                            json.dumps(self._strategy.last_ob_decision, sort_keys=True),
                         )
-                        self._log.info("[%s] Armed triggers | %s", symbol, trig_desc)
-                    elif self._strategy.last_diagnostic:
-                        self._log.info("[%s] No signal | %s", symbol, self._strategy.last_diagnostic)
-                    continue
+                    if signal is None:
+                        armed = self._strategy.prepare_armed_triggers(
+                            spec,
+                            fut_bars,
+                            snapshot,
+                            option_bars_by_token,
+                            ob_context=ob_context,
+                            ob_engine=self._ob_engines.get(symbol),
+                            now=now,
+                        )
+                        with self._trigger_lock:
+                            if armed:
+                                self._armed_triggers[symbol] = armed
+                            else:
+                                self._armed_triggers.pop(symbol, None)
+                        if armed:
+                            tokens = [t.contract.instrument_token for t in armed]
+                            if snapshot.futures is not None:
+                                tokens.append(snapshot.futures.instrument_token)
+                            self._broker.ensure_ws_subscribed(tokens)
+                            trig_desc = ", ".join(
+                                f"{t.contract.tradingsymbol}>={t.trigger_price:.2f}({t.top_ma_label})"
+                                for t in armed
+                            )
+                            self._log.info("[%s] Armed triggers | %s", symbol, trig_desc)
+                        elif self._strategy.last_diagnostic:
+                            self._log.info("[%s] No signal | %s", symbol, self._strategy.last_diagnostic)
+                        continue
 
                 with self._trigger_lock:
                     self._armed_triggers.pop(symbol, None)

@@ -82,16 +82,40 @@ DEFAULT_UNDERLYINGS: Dict[str, UnderlyingSpec] = {
 
 @dataclass(frozen=True)
 class RiskConfig:
-    lots_per_trade: int = 1
+    lots_per_trade: int = 4
+    lots_by_underlying: Dict[str, int] = field(
+        default_factory=lambda: {"NIFTY": 4, "SENSEX": 6, "BANKNIFTY": 6}
+    )
     max_daily_loss_inr: float = 5_000.0
-    max_open_positions: int = 1
+    max_open_positions: int = 3
     max_trades_per_day: int = 60
     cooldown_after_sl_seconds: int = 300
 
 
 @dataclass(frozen=True)
 class StrategyConfig:
-    candidate_strike_offsets: tuple[int, ...] = (0, -1)  # 0=ATM, -1=1-step ITM (ATM-50 CE / ATM+50 PE on NIFTY)
+    entry_mode: str = "MOMENTUM_SPIKE"  # MOMENTUM_SPIKE | STAGE2_MA
+    exit_mode: str = "INR_PROFIT_STAIRCASE"  # INR_PROFIT_STAIRCASE | CHANDELIER
+    expiry_filter_enabled: bool = True
+    spot_strike_range_by_underlying: Dict[str, float] = field(
+        default_factory=lambda: {"NIFTY": 200.0, "SENSEX": 500.0, "BANKNIFTY": 500.0}
+    )
+    spike_window_seconds: int = 60
+    spike_base_min_price: float = 20.0
+    spike_base_max_price: float = 80.0
+    spike_tier1_max_price: float = 30.0
+    spike_tier1_pct: float = 50.0
+    spike_tier2_max_price: float = 50.0
+    spike_tier2_pct: float = 40.0
+    spike_tier3_max_price: float = 80.0
+    spike_tier3_pct: float = 30.0
+    require_entry_above_ema10: bool = True
+    profit_breakeven_inr: float = 1_000.0
+    profit_trail_start_inr: float = 2_000.0
+    profit_trail_step_inr: float = 1_000.0
+    profit_trail_lock_inr: float = 500.0
+    profit_ema20_switch_inr: float = 5_000.0
+    candidate_strike_offsets: tuple[int, ...] = (0, -1)  # 0=ATM, -1=1-step ITM (used in STAGE2_MA)
     strike_offset_steps: int = 0
     chain_strikes_each_side: int = 8
     min_option_oi: int = 50_000
@@ -114,7 +138,8 @@ class StrategyConfig:
     chandelier_tighten_pct: float = 30.0
     chandelier_tighten_max_pts: float = 40.0
     chandelier_mult_tight: float = 1.2
-    partial_tp_trigger_pct: float = 25.0
+    partial_tp_trigger_pct: float = 100.0
+    partial_tp_book_pct: float = 70.0
     hard_tp_pct: float = 0.0
     exit_ema10_mode: str = "OFF"  # OFF | PRE_TRAILING | ALWAYS
     stage1_bias_mode: str = "DUAL"  # DUAL (arm/eval both CE & PE) | STRICT (Stage 1 single-side lock)
@@ -166,13 +191,13 @@ class VolumetricOBConfig:
 class BotConfig:
     mode: BotMode = BotMode.PAPER
     use_simulated_feed: bool = False
-    underlyings: List[str] = field(default_factory=lambda: ["NIFTY"])
+    underlyings: List[str] = field(default_factory=lambda: ["NIFTY", "SENSEX", "BANKNIFTY"])
     underlying_specs: Dict[str, UnderlyingSpec] = field(default_factory=lambda: dict(DEFAULT_UNDERLYINGS))
     product: ProductType = ProductType.NRML
     kite_api_key: str = ""
     kite_api_secret: str = ""
     kite_access_token: str = ""
-    poll_interval_seconds: int = 15
+    poll_interval_seconds: int = 5
     market_open_time: time = time(9, 20)
     no_new_entry_after: time = time(15, 30)
     square_off_time: time = time(15, 39)
@@ -248,7 +273,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
     product_raw = get_str("PRODUCT_TYPE", "NRML").strip().upper()
     product = ProductType(product_raw) if product_raw in {"MIS", "NRML"} else ProductType.NRML
 
-    underlyings_raw = get_str("UNDERLYINGS", "NIFTY")
+    underlyings_raw = get_str("UNDERLYINGS", "NIFTY,SENSEX,BANKNIFTY")
     underlyings = [u.strip().upper() for u in underlyings_raw.split(",") if u.strip()]
 
     specs = dict(DEFAULT_UNDERLYINGS)
@@ -289,15 +314,64 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
     if sl_order_type not in {"SL", "SL-M"}:
         sl_order_type = "SL"
 
+    lots_by_underlying = {"NIFTY": 4, "SENSEX": 6, "BANKNIFTY": 6}
+    lots_override_raw = merged.get("LOTS_BY_UNDERLYING", "").strip()
+    if lots_override_raw:
+        try:
+            parsed_lots = json.loads(lots_override_raw)
+            for sym, val in parsed_lots.items():
+                lots_by_underlying[str(sym).strip().upper()] = max(1, int(val))
+        except (json.JSONDecodeError, ValueError, TypeError):
+            pass
+
+    spot_ranges = {"NIFTY": 200.0, "SENSEX": 500.0, "BANKNIFTY": 500.0}
+    ranges_override_raw = merged.get("SPOT_STRIKE_RANGE_BY_UNDERLYING", "").strip()
+    if ranges_override_raw:
+        try:
+            parsed_ranges = json.loads(ranges_override_raw)
+            for sym, val in parsed_ranges.items():
+                spot_ranges[str(sym).strip().upper()] = max(0.0, float(val))
+        except (json.JSONDecodeError, ValueError, TypeError):
+            pass
+
+    entry_mode_raw = get_str("ENTRY_MODE", "MOMENTUM_SPIKE").strip().upper()
+    entry_mode = entry_mode_raw if entry_mode_raw in {"MOMENTUM_SPIKE", "STAGE2_MA"} else "MOMENTUM_SPIKE"
+    exit_mode_raw = get_str("EXIT_MODE", "INR_PROFIT_STAIRCASE").strip().upper()
+    exit_mode = (
+        exit_mode_raw
+        if exit_mode_raw in {"INR_PROFIT_STAIRCASE", "CHANDELIER"}
+        else "INR_PROFIT_STAIRCASE"
+    )
+
     risk = RiskConfig(
-        lots_per_trade=max(1, get_int("LOTS_PER_TRADE", 1)),
+        lots_per_trade=max(1, get_int("LOTS_PER_TRADE", 4)),
+        lots_by_underlying=lots_by_underlying,
         max_daily_loss_inr=get_float("MAX_DAILY_LOSS_INR", 5_000.0),
-        max_open_positions=max(1, get_int("MAX_OPEN_POSITIONS", 1)),
+        max_open_positions=max(1, get_int("MAX_OPEN_POSITIONS", 3)),
         max_trades_per_day=get_int("MAX_TRADES_PER_DAY", 60),
         cooldown_after_sl_seconds=get_int("COOLDOWN_AFTER_SL_SECONDS", 300),
     )
 
     strategy = StrategyConfig(
+        entry_mode=entry_mode,
+        exit_mode=exit_mode,
+        expiry_filter_enabled=_parse_bool(merged.get("EXPIRY_FILTER_ENABLED"), True),
+        spot_strike_range_by_underlying=spot_ranges,
+        spike_window_seconds=max(10, get_int("SPIKE_WINDOW_SECONDS", 60)),
+        spike_base_min_price=get_float("SPIKE_BASE_MIN_PRICE", 20.0),
+        spike_base_max_price=get_float("SPIKE_BASE_MAX_PRICE", 80.0),
+        spike_tier1_max_price=get_float("SPIKE_TIER1_MAX_PRICE", 30.0),
+        spike_tier1_pct=get_float("SPIKE_TIER1_PCT", 50.0),
+        spike_tier2_max_price=get_float("SPIKE_TIER2_MAX_PRICE", 50.0),
+        spike_tier2_pct=get_float("SPIKE_TIER2_PCT", 40.0),
+        spike_tier3_max_price=get_float("SPIKE_TIER3_MAX_PRICE", 80.0),
+        spike_tier3_pct=get_float("SPIKE_TIER3_PCT", 30.0),
+        require_entry_above_ema10=_parse_bool(merged.get("REQUIRE_ENTRY_ABOVE_EMA10"), True),
+        profit_breakeven_inr=get_float("PROFIT_BREAKEVEN_INR", 1_000.0),
+        profit_trail_start_inr=get_float("PROFIT_TRAIL_START_INR", 2_000.0),
+        profit_trail_step_inr=max(100.0, get_float("PROFIT_TRAIL_STEP_INR", 1_000.0)),
+        profit_trail_lock_inr=get_float("PROFIT_TRAIL_LOCK_INR", 500.0),
+        profit_ema20_switch_inr=get_float("PROFIT_EMA20_SWITCH_INR", 5_000.0),
         candidate_strike_offsets=candidate_offsets,
         strike_offset_steps=get_int("STRIKE_OFFSET_STEPS", 0),
         chain_strikes_each_side=get_int("CHAIN_STRIKES_EACH_SIDE", 8),
@@ -321,7 +395,8 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         chandelier_tighten_pct=get_float("CHANDELIER_TIGHTEN_PCT", 30.0),
         chandelier_tighten_max_pts=max(0.0, get_float("CHANDELIER_TIGHTEN_MAX_PTS", 40.0)),
         chandelier_mult_tight=get_float("CHANDELIER_MULT_TIGHT", 1.2),
-        partial_tp_trigger_pct=get_float("PARTIAL_TP_TRIGGER_PCT", 25.0),
+        partial_tp_trigger_pct=get_float("PARTIAL_TP_TRIGGER_PCT", 100.0),
+        partial_tp_book_pct=get_float("PARTIAL_TP_BOOK_PCT", 70.0),
         hard_tp_pct=max(0.0, get_float("HARD_TP_PCT", 0.0)),
         exit_ema10_mode=exit_ema10_mode,
         stage1_bias_mode=stage1_bias_mode,
@@ -384,7 +459,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         kite_api_key=get_str("KITE_API_KEY", ""),
         kite_api_secret=get_str("KITE_API_SECRET", ""),
         kite_access_token=get_str("KITE_ACCESS_TOKEN", ""),
-        poll_interval_seconds=get_int("POLL_INTERVAL_SECONDS", 15),
+        poll_interval_seconds=get_int("POLL_INTERVAL_SECONDS", 5),
         market_open_time=_parse_time(get_str("MARKET_OPEN_TIME", "09:20"), time(9, 20)),
         no_new_entry_after=_parse_time(get_str("NO_NEW_ENTRY_AFTER", "15:30"), time(15, 30)),
         square_off_time=_parse_time(get_str("SQUARE_OFF_TIME", "15:39"), time(15, 39)),

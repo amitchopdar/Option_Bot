@@ -363,7 +363,14 @@ def test_precalculated_armed_triggers_and_instant_ws_execution(tmp_path: Path) -
         underlyings=["NIFTY"],
         db_path=str(tmp_path / "bot.sqlite"),
         enable_broker_sl_order=False,
-        strategy=StrategyConfig(rsi_bull_max=100.0, pcr_bull_min=1.0, option_volume_surge_multiplier=1.5),
+        strategy=StrategyConfig(
+            entry_mode="STAGE2_MA",
+            exit_mode="CHANDELIER",
+            expiry_filter_enabled=False,
+            rsi_bull_max=100.0,
+            pcr_bull_min=1.0,
+            option_volume_surge_multiplier=1.5,
+        ),
         volumetric_ob=VolumetricOBConfig(enabled=False, mode="OFF"),
     )
     bot = TradingBot(cfg, broker=broker)
@@ -394,7 +401,7 @@ def test_precalculated_armed_triggers_and_instant_ws_execution(tmp_path: Path) -
 def test_trailing_sl_10_pct_post_15_pct_and_ema10_close_exit() -> None:
     from zerodha_bot.execution import estimate_zerodha_option_charges
 
-    cfg = StrategyConfig()  # stop_loss_pct=12.0, max_sl=20, BE at min(4%,8pt), trail at min(12%,15pt)
+    cfg = StrategyConfig(exit_mode="CHANDELIER", partial_tp_trigger_pct=25.0, partial_tp_book_pct=50.0)  # legacy Chandelier mode
     assert cfg.stop_loss_pct == 12.0
     assert cfg.breakeven_trigger_pct == 4.0
     assert cfg.trailing_trigger_pct == 12.0
@@ -499,7 +506,7 @@ def test_trailing_sl_10_pct_post_15_pct_and_ema10_close_exit() -> None:
     assert strat.check_exit(pos_ema, 104.0, bars_below_ema10) is None
 
     # When EXIT_EMA10_MODE="PRE_TRAILING", cuts weak trades before +15% but ignores EMA10 once Chandelier activates
-    strat_pre = OptionBuyingStrategy(StrategyConfig(exit_ema10_mode="PRE_TRAILING"))
+    strat_pre = OptionBuyingStrategy(StrategyConfig(exit_mode="CHANDELIER", exit_ema10_mode="PRE_TRAILING"))
     assert strat_pre.check_exit(pos_ema, 104.0, bars_below_ema10) == "OPT_1M_BELOW_EMA10"
 
     # Chandelier Trail + Breakeven Lock + Multi-lot TP1
@@ -535,7 +542,9 @@ def test_trailing_sl_10_pct_post_15_pct_and_ema10_close_exit() -> None:
         opened_at=datetime(2026, 12, 1, 10, 18),
         entry_order_id="ORD-CHAND",
     )
-    strat_chand = OptionBuyingStrategy(StrategyConfig())
+    strat_chand = OptionBuyingStrategy(
+        StrategyConfig(exit_mode="CHANDELIER", partial_tp_trigger_pct=25.0, partial_tp_book_pct=0.0)
+    )
     # At +16% (116.0), Breakeven + Chandelier activate; 116 - 2*4 = 108 >= 102 breakeven floor
     assert strat_chand.check_exit(pos_chand, 116.0, bars_chand) is None
     assert pos_chand.trailing_active is True
@@ -644,3 +653,349 @@ def test_dual_side_stage2_allows_ce_even_when_pcr_bearish() -> None:
     armed = strat.prepare_armed_triggers(spec, fut_bars, snap, {101: armed_bars, 201: armed_bars})
     armed_types = {t.option_type for t in armed}
     assert armed_types == {OptionType.CE, OptionType.PE}
+
+
+def test_expiry_filter_and_spot_range_spike_candidates() -> None:
+    from zerodha_bot.config import load_config
+    from zerodha_bot.option_chain import OptionChainAnalyzer, is_expiry_or_minus_one_day
+
+    cfg = load_config()
+    assert cfg.underlyings == ["NIFTY", "SENSEX", "BANKNIFTY"]
+    assert cfg.poll_interval_seconds == 5
+    assert cfg.risk.max_open_positions == 3
+    assert cfg.risk.lots_by_underlying == {"NIFTY": 4, "SENSEX": 6, "BANKNIFTY": 6}
+    assert cfg.strategy.entry_mode == "MOMENTUM_SPIKE"
+    assert cfg.strategy.exit_mode == "INR_PROFIT_STAIRCASE"
+    assert cfg.strategy.partial_tp_trigger_pct == 100.0
+    assert cfg.strategy.partial_tp_book_pct == 70.0
+
+    # Expiry day, Expiry - 1 day, and Friday -> Monday expiry
+    assert is_expiry_or_minus_one_day(date(2026, 12, 29), date(2026, 12, 29)) is True
+    assert is_expiry_or_minus_one_day(date(2026, 12, 28), date(2026, 12, 29)) is True
+    assert is_expiry_or_minus_one_day(date(2026, 12, 25), date(2026, 12, 28)) is True  # Fri -> Mon
+    assert is_expiry_or_minus_one_day(date(2026, 12, 28), date(2026, 12, 31)) is False  # 3d away
+
+    # Strike range within ±200 of NIFTY spot (24350 -> 24150..24550)
+    def _q(strike: float, ot: OptionType, ltp: float) -> OptionQuote:
+        return OptionQuote(
+            tradingsymbol=f"NIFTY26DEC{int(strike)}{ot.value}",
+            instrument_token=int(strike) + (1 if ot == OptionType.CE else 2),
+            exchange="NFO",
+            underlying="NIFTY",
+            expiry=date(2026, 12, 29),
+            strike=strike,
+            option_type=ot,
+            lot_size=65,
+            ltp=ltp,
+            bid=ltp - 0.1,
+            ask=ltp + 0.1,
+            oi=500_000,
+            oi_change=10_000,
+            volume=50_000,
+        )
+
+    snap = OptionChainSnapshot(
+        underlying="NIFTY",
+        spot_price=24350.0,
+        futures_price=24370.0,
+        expiry=date(2026, 12, 29),
+        atm_strike=24350.0,
+        timestamp=datetime(2026, 12, 28, 10, 0),
+        calls={
+            24550.0: _q(24550.0, OptionType.CE, 42.0),   # within 200 -> keep
+            24600.0: _q(24600.0, OptionType.CE, 30.0),   # 250 away -> exclude
+            24350.0: _q(24350.0, OptionType.CE, 220.0),  # > 160 -> exclude
+        },
+        puts={
+            24150.0: _q(24150.0, OptionType.PE, 38.0),   # within 200 -> keep
+            24100.0: _q(24100.0, OptionType.PE, 25.0),   # 250 away -> exclude
+        },
+    )
+    selected = OptionChainAnalyzer().select_spot_range_spike_candidates(
+        snap, DEFAULT_UNDERLYINGS["NIFTY"], cfg.strategy
+    )
+    assert {(q.strike, q.option_type) for q in selected} == {
+        (24550.0, OptionType.CE),
+        (24150.0, OptionType.PE),
+    }
+
+
+def test_rolling_1m_spike_tiers_and_entry_above_ema10() -> None:
+    cfg = StrategyConfig()
+    strat = OptionBuyingStrategy(cfg)
+    spec = DEFAULT_UNDERLYINGS["NIFTY"]
+
+    assert strat.required_spike_pct_for_base(19.5, cfg) is None
+    assert strat.required_spike_pct_for_base(25.0, cfg) == 50.0
+    assert strat.required_spike_pct_for_base(40.0, cfg) == 40.0
+    assert strat.required_spike_pct_for_base(65.0, cfg) == 30.0
+    assert strat.required_spike_pct_for_base(85.0, cfg) is None
+
+    def _quote(tok: int, strike: float, ot: OptionType, ltp: float) -> OptionQuote:
+        return OptionQuote(
+            tradingsymbol=f"NIFTY26DEC{int(strike)}{ot.value}",
+            instrument_token=tok,
+            exchange="NFO",
+            underlying="NIFTY",
+            expiry=date(2026, 12, 29),
+            strike=strike,
+            option_type=ot,
+            lot_size=65,
+            ltp=ltp,
+            bid=ltp - 0.2,
+            ask=ltp,
+            oi=500_000,
+            oi_change=10_000,
+            volume=50_000,
+        )
+
+    t0 = datetime(2026, 12, 28, 10, 0, 0)
+    t1 = t0 + timedelta(seconds=60)
+    bars_low = _make_bars_from_closes([26.0] * 15, start_dt=t0 - timedelta(minutes=15))
+
+    # Tier 1: base=26.0 -> +46% (38.0) fails, +50% (39.0) triggers!
+    q_ce = _quote(101, 24450.0, OptionType.CE, 38.0)
+    snap = OptionChainSnapshot("NIFTY", 24350.0, 24360.0, date(2026, 12, 29), 24350.0, t1, calls={24450.0: q_ce}, puts={})
+    strat.record_option_price(101, t0, 26.0)
+    strat.record_option_price(101, t1, 38.0)
+    assert strat.evaluate_momentum_spike(spec, snap, [q_ce], {101: bars_low}, now=t1, live_ltp_by_token={101: 38.0}) is None
+
+    q_ce_hit = _quote(101, 24450.0, OptionType.CE, 39.0)
+    strat.record_option_price(101, t1, 39.0)
+    sig = strat.evaluate_momentum_spike(spec, snap, [q_ce_hit], {101: bars_low}, now=t1, live_ltp_by_token={101: 39.0})
+    assert sig is not None
+    assert sig.option_type == OptionType.CE
+    assert sig.stop_loss == 26.0  # 10 EMA!
+
+    # Tier 2 (40 -> +40% = 56) & Tier 3 (60 -> +30% = 78 PE)
+    bars_pe = _make_bars_from_closes([60.0] * 15, start_dt=t0 - timedelta(minutes=15))
+    q_pe = _quote(201, 24250.0, OptionType.PE, 78.0)
+    strat.record_option_price(201, t0, 60.0)
+    strat.record_option_price(201, t1, 78.0)
+    sig_pe = strat.evaluate_momentum_spike(spec, snap, [q_pe], {201: bars_pe}, now=t1, live_ltp_by_token={201: 78.0})
+    assert sig_pe is not None and sig_pe.option_type == OptionType.PE and sig_pe.stop_loss == 60.0
+
+    # Reject if entry_price <= 10 EMA
+    bars_high_ema = _make_bars_from_closes([85.0] * 15, start_dt=t0 - timedelta(minutes=15))
+    assert strat.evaluate_momentum_spike(spec, snap, [q_pe], {201: bars_high_ema}, now=t1, live_ltp_by_token={201: 78.0}) is None
+    assert "<=EMA10" in strat.last_diagnostic
+
+
+def test_inr_profit_staircase_20ema_and_70pct_partial_tp() -> None:
+    from zerodha_bot.execution import estimate_zerodha_option_charges
+
+    cfg = StrategyConfig()  # INR_PROFIT_STAIRCASE, 70% @ +100%
+    strat = OptionBuyingStrategy(cfg)
+
+    # 4 lots NIFTY (260 qty) @ 50.0, initial 10 EMA SL = 42.0
+    pos = Position(
+        position_id="POS-STAIR",
+        underlying="NIFTY",
+        tradingsymbol="NIFTY26DEC24450CE",
+        exchange="NFO",
+        expiry=date(2026, 12, 29),
+        strike=24450.0,
+        option_type=OptionType.CE,
+        quantity=260,
+        lot_size=65,
+        initial_quantity=260,
+        entry_price=50.0,
+        current_price=50.0,
+        stop_loss=42.0,
+        target=100.0,
+        highest_price=50.0,
+        trailing_active=False,
+        opened_at=datetime(2026, 12, 28, 10, 0),
+        entry_order_id="ORD-STAIR",
+    )
+
+    # Profit = 1040 (>= 1000): SL moves to cost + brokerage (>= 0 net PnL at SL)
+    bars_20 = _make_bars_from_closes([45.0] * 20)
+    assert strat.check_exit(pos, 54.0, bars_20) is None
+    assert pos.trailing_active is True
+    assert pos.stop_loss > 50.0
+    net_be = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
+    assert net_be >= 0.0
+
+    # Profit = 2080 (> 2000): SL locks +500 + brokerage
+    assert strat.check_exit(pos, 58.0, bars_20) is None
+    net_500 = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
+    assert net_500 >= 500.0
+
+    # Profit = 3120 (> 3000): SL locks +1000 + brokerage
+    assert strat.check_exit(pos, 62.0, bars_20) is None
+    net_1000 = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
+    assert net_1000 >= 1000.0
+
+    # Profit > 5000 (e.g. 72.0 -> +5720) with 20 EMA at 66.0 (> step SL ~57.9): SL jumps to 66.0!
+    bars_20_high = _make_bars_from_closes([66.0] * 25)
+    assert strat.check_exit(pos, 72.0, bars_20_high) is None
+    assert pos.stop_loss == 66.0
+
+    # At +100% (100.0): book ceil(4 * 0.70) = 3 lots (195 of 260), leaving 1 lot (65)
+    assert strat.check_partial_tp(pos, 100.0) == 195
+    pos.quantity = 65
+    pos.partial_profit_booked = True
+
+    # Verify SENSEX/BANKNIFTY 6-lot rounding: ceil(6 * 0.70) = 5 lots!
+    pos_bn = Position(
+        position_id="POS-BN",
+        underlying="BANKNIFTY",
+        tradingsymbol="BANKNIFTY26DEC52000CE",
+        exchange="NFO",
+        expiry=date(2026, 12, 29),
+        strike=52000.0,
+        option_type=OptionType.CE,
+        quantity=180,
+        lot_size=30,
+        initial_quantity=180,
+        entry_price=50.0,
+        current_price=100.0,
+        stop_loss=60.0,
+        target=100.0,
+        highest_price=100.0,
+        trailing_active=True,
+        opened_at=datetime(2026, 12, 28, 10, 0),
+        entry_order_id="ORD-BN",
+    )
+    assert strat.check_partial_tp(pos_bn, 100.0) == 150  # 5 lots of 30
+
+    # Remaining 1 NIFTY lot keeps max(locked SL, 20 EMA) without ever moving SL down
+    assert strat.check_exit(pos, 95.0, _make_bars_from_closes([60.0] * 25)) is None
+    assert pos.stop_loss == 66.0
+    assert strat.check_exit(pos, 98.0, _make_bars_from_closes([74.0] * 25)) is None
+    assert pos.stop_loss == 74.0
+    assert strat.check_exit(pos, 73.5, _make_bars_from_closes([74.0] * 25)) == "TRAILING_SL"
+
+
+def test_bot_expiry_filter_and_multi_index_margin_gate(tmp_path: Path) -> None:
+    from zerodha_bot.bot import TradingBot
+    from zerodha_bot.config import BotConfig, RiskConfig
+    from zerodha_bot.kite_adapter import BrokerClient
+    from zerodha_bot.models import BotMode, OrderRequest, OrderResult, OrderStatus, OrderType
+
+    class _MultiExpiryBroker(BrokerClient):
+        def __init__(self, margin: float) -> None:
+            self.margin = margin
+            self.spot = {"NIFTY": 24350.0, "SENSEX": 80000.0, "BANKNIFTY": 52000.0}
+            self.expiries = {
+                "NIFTY": date(2026, 12, 29),      # Expiry - 1 -> SCAN
+                "SENSEX": date(2026, 12, 28),     # Expiry Day -> SCAN
+                "BANKNIFTY": date(2027, 1, 28),   # 31d away -> SKIP
+            }
+            self.ltp_ce = {"NIFTY": 60.0, "SENSEX": 60.0, "BANKNIFTY": 60.0}
+            self.orders: list[OrderRequest] = []
+
+        def validate_session(self) -> bool:
+            return True
+
+        def get_nearest_futures(self, spec) -> FuturesContract:
+            raise NotImplementedError
+
+        def get_weekly_option_chain(self, spec, strikes_each_side: int = 8) -> OptionChainSnapshot:
+            sym = spec.symbol
+            s = self.spot[sym]
+            ltp = self.ltp_ce[sym]
+            tok = {"NIFTY": 1001, "SENSEX": 2001, "BANKNIFTY": 3001}[sym]
+            q = OptionQuote(
+                tradingsymbol=f"{sym}DEC{int(s)}CE",
+                instrument_token=tok,
+                exchange=spec.fo_exchange,
+                underlying=sym,
+                expiry=self.expiries[sym],
+                strike=s,
+                option_type=OptionType.CE,
+                lot_size=spec.lot_size,
+                ltp=ltp,
+                bid=ltp - 0.5,
+                ask=ltp,
+                oi=500_000,
+                oi_change=10_000,
+                volume=50_000,
+            )
+            return OptionChainSnapshot(sym, s, s, self.expiries[sym], s, datetime(2026, 12, 28, 10, 0), calls={s: q}, puts={})
+
+        def get_1m_bars(self, instrument_token: int, exchange: str, tradingsymbol: str, lookback_bars: int = 240) -> list[Bar1m]:
+            return _make_bars_from_closes([60.0] * 25, start_dt=datetime(2026, 12, 28, 9, 15))
+
+        def get_quote_ltp(self, exchange: str, tradingsymbol: str) -> float:
+            return 78.0
+
+        def place_order(self, request: OrderRequest) -> OrderResult:
+            self.orders.append(request)
+            oid = f"ORD-{len(self.orders)}"
+            if request.order_type in (OrderType.SL, OrderType.SLM):
+                return OrderResult(oid, OrderStatus.OPEN, request.tradingsymbol, request.side, request.order_type, request.quantity, request.trigger_price, datetime.now(), request.tag)
+            return OrderResult(oid, OrderStatus.COMPLETE, request.tradingsymbol, request.side, request.order_type, request.quantity, 78.0, datetime.now(), request.tag)
+
+        def modify_order(self, order_id: str, trigger_price: float = 0.0, price: float = 0.0, quantity: int = 0) -> bool:
+            return True
+
+        def cancel_order(self, order_id: str) -> bool:
+            return True
+
+        def get_order_status(self, order_id: str) -> OrderResult | None:
+            return None
+
+        def find_order_by_tag(self, tag: str) -> OrderResult | None:
+            return None
+
+        def get_net_positions(self) -> dict[str, int]:
+            return {}
+
+        def get_available_margin(self) -> float:
+            return self.margin
+
+    # Margin 25,000 covers NIFTY (4*65*78 = 20,280) AND SENSEX (6*20*78 = 9,360)? Only NIFTY fits if deducted!
+    # Give margin = 50,000 so BOTH NIFTY and SENSEX (expiring/exp-1) open 1 position each; BANKNIFTY skipped by expiry!
+    broker = _MultiExpiryBroker(margin=50_000.0)
+    cfg = BotConfig(
+        mode=BotMode.LIVE,
+        use_simulated_feed=False,
+        underlyings=["NIFTY", "SENSEX", "BANKNIFTY"],
+        db_path=str(tmp_path / "bot.sqlite"),
+        risk=RiskConfig(),
+        strategy=StrategyConfig(),
+    )
+    bot = TradingBot(cfg, broker=broker)
+    try:
+        t0 = datetime(2026, 12, 28, 10, 0, 0)
+        t1 = datetime(2026, 12, 28, 10, 1, 0)
+        r0 = bot.run_cycle(override_now=t0)
+        assert r0.orders_opened == 0
+
+        # +30% jump on 60 base -> 78 on all 3; only NIFTY & SENSEX pass expiry filter and both open 1 each!
+        broker.ltp_ce = {"NIFTY": 78.0, "SENSEX": 78.0, "BANKNIFTY": 78.0}
+        r1 = bot.run_cycle(override_now=t1)
+        assert r1.orders_opened == 2
+        assert {p.underlying for p in bot.open_positions} == {"NIFTY", "SENSEX"}
+        assert {p.quantity for p in bot.open_positions} == {260, 120}
+        # Entry orders are MARKET, followed immediately by resting broker SL at 10 EMA (60.0)
+        entry_orders = [o for o in broker.orders if o.order_type == OrderType.MARKET]
+        sl_orders = [o for o in broker.orders if o.order_type == OrderType.SL]
+        assert len(entry_orders) == 2 and len(sl_orders) == 2
+        assert all(s.trigger_price == 60.0 for s in sl_orders)
+    finally:
+        bot.close()
+
+    # Insufficient margin blocks entry cleanly
+    low_broker = _MultiExpiryBroker(margin=5_000.0)
+    bot_low = TradingBot(
+        BotConfig(
+            mode=BotMode.LIVE,
+            use_simulated_feed=False,
+            underlyings=["NIFTY"],
+            db_path=str(tmp_path / "bot_low.sqlite"),
+            risk=RiskConfig(),
+            strategy=StrategyConfig(),
+        ),
+        broker=low_broker,
+    )
+    try:
+        bot_low.run_cycle(override_now=datetime(2026, 12, 28, 10, 0, 0))
+        low_broker.ltp_ce["NIFTY"] = 78.0
+        r_low = bot_low.run_cycle(override_now=datetime(2026, 12, 28, 10, 1, 0))
+        assert r_low.orders_opened == 0
+        assert len(bot_low.open_positions) == 0
+    finally:
+        bot_low.close()

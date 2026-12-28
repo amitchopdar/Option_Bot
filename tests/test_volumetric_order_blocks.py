@@ -442,6 +442,8 @@ def test_kite_client_5m_rate_limit_and_bot_stale_fail_open(tmp_path: Path, caplo
         respect_market_hours=True,
         db_path=str(tmp_path / "bot.sqlite"),
         strategy=StrategyConfig(
+            entry_mode="STAGE2_MA",
+            expiry_filter_enabled=False,
             rsi_bull_max=95.0,
             pcr_bull_min=0.5,
             min_confidence=0.45,

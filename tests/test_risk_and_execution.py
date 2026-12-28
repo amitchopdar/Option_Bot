@@ -159,6 +159,7 @@ def test_risk_sizing_freeze_slices_cooldown_and_kill_switch() -> None:
     risk = RiskManager(
         RiskConfig(
             lots_per_trade=3,
+            lots_by_underlying={"NIFTY": 3},
             max_daily_loss_inr=3_000.0,
             max_open_positions=1,
             max_trades_per_day=4,
@@ -202,7 +203,7 @@ def test_paper_execution_charges_and_pnl() -> None:
     pos, orders = engine.open_position(sig, quantity=20)
     assert len(orders) == 1
     assert orders[0].average_price == 200.0
-    assert engine.get_available_margin() == 10_000_000.0
+    assert engine.get_available_margin() == 10_000_000.0 - (200.0 * 20)
 
     exit_ord = engine.close_position(pos, exit_price_hint=260.0, exit_reason="TARGET_HIT")
     assert exit_ord.average_price == 260.0

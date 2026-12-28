@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time as time_mod
 import uuid
 from datetime import datetime
@@ -45,6 +46,12 @@ def capped_pct_points(price: float, pct: float, max_pts: float) -> float:
     return raw
 
 
+def _round_up_to_tick(price: float, tick: float = 0.05) -> float:
+    if tick <= 0:
+        return round(price, 2)
+    return round((math.ceil((price / tick) - 1e-9)) * tick, 2)
+
+
 def brokerage_breakeven_price(
     entry_price: float,
     quantity: int,
@@ -57,6 +64,21 @@ def brokerage_breakeven_price(
     charges = estimate_zerodha_option_charges(entry_price, entry_price, qty)
     charges_per_unit = charges / float(qty)
     return round_to_tick(entry_price + charges_per_unit + max(0.0, slippage_buffer_pts))
+
+
+def brokerage_plus_profit_price(
+    entry_price: float,
+    quantity: int,
+    net_profit_inr: float = 0.0,
+) -> float:
+    """Return SL price (rounded up to 0.05 tick) locking >= `net_profit_inr` after Zerodha charges."""
+    if entry_price <= 0:
+        return 0.0
+    qty = max(1, int(quantity))
+    target_exit_approx = max(0.05, entry_price + max(0.0, net_profit_inr) / float(qty))
+    charges = estimate_zerodha_option_charges(entry_price, target_exit_approx, qty)
+    raw = entry_price + (max(0.0, net_profit_inr) + charges) / float(qty)
+    return _round_up_to_tick(raw)
 
 
 class ExecutionEngine:
@@ -75,7 +97,7 @@ class ExecutionEngine:
 
     def get_available_margin(self) -> float:
         if self._cfg.mode == BotMode.PAPER:
-            return 10_000_000.0
+            return round(self._paper_cash, 2)
         return self._broker.get_available_margin()
 
     def open_position(
@@ -150,8 +172,24 @@ class ExecutionEngine:
             self._cfg.strategy.trailing_trigger_pct,
             self._cfg.strategy.trailing_max_trigger_pts,
         )
-        stop_loss = round_to_tick(max(0.5, fill_price - sl_dist))
-        target = round_to_tick(fill_price + trig_dist)
+        if (
+            self._cfg.strategy.exit_mode.upper() == "INR_PROFIT_STAIRCASE"
+            and signal.stop_loss > 0
+            and signal.stop_loss < fill_price
+        ):
+            stop_loss = round_to_tick(max(0.5, float(signal.stop_loss)))
+        else:
+            stop_loss = round_to_tick(max(0.5, fill_price - sl_dist))
+
+        if (
+            self._cfg.strategy.exit_mode.upper() == "INR_PROFIT_STAIRCASE"
+            and self._cfg.strategy.partial_tp_trigger_pct > 0
+        ):
+            target = round_to_tick(
+                fill_price * (1.0 + self._cfg.strategy.partial_tp_trigger_pct / 100.0)
+            )
+        else:
+            target = round_to_tick(fill_price + trig_dist)
 
         if self._cfg.mode == BotMode.LIVE and self._cfg.enable_broker_sl_order:
             sl_req = self._build_broker_sl_request(

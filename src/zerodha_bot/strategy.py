@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime
-from typing import Any, Dict, Optional, Sequence, Tuple
+from collections import deque
+from datetime import datetime, timedelta
+from typing import Any, Deque, Dict, Optional, Sequence, Tuple
 
 from .config import StrategyConfig, UnderlyingSpec
-from .execution import brokerage_breakeven_price, capped_pct_points
+from .execution import brokerage_breakeven_price, brokerage_plus_profit_price, capped_pct_points
 from .indicators import (
     chandelier_stop_long,
     check_15m_below_mas,
@@ -62,6 +63,177 @@ class OptionBuyingStrategy:
         self._analyzer = analyzer or OptionChainAnalyzer()
         self.last_diagnostic: str = ""
         self.last_ob_decision: Optional[Dict[str, Any]] = None
+        self._rolling_prices: Dict[int, Deque[Tuple[datetime, float]]] = {}
+
+    @staticmethod
+    def required_spike_pct_for_base(base_price: float, cfg: StrategyConfig) -> Optional[float]:
+        """Return required 1m % upside move for a `20-80` base price, or None if outside band."""
+        if base_price < cfg.spike_base_min_price or base_price > cfg.spike_base_max_price:
+            return None
+        if base_price <= cfg.spike_tier1_max_price:
+            return cfg.spike_tier1_pct
+        if base_price <= cfg.spike_tier2_max_price:
+            return cfg.spike_tier2_pct
+        return cfg.spike_tier3_pct
+
+    def record_option_price(self, instrument_token: int, ts: datetime, price: float) -> None:
+        """Append `(ts, price)` for rolling 1-minute spike comparisons and prune stale points."""
+        if instrument_token <= 0 or price <= 0:
+            return
+        buf = self._rolling_prices.setdefault(instrument_token, deque())
+        buf.append((ts, float(price)))
+        cutoff = ts - timedelta(seconds=max(120, self._cfg.spike_window_seconds + 60))
+        while buf and buf[0][0] < cutoff:
+            buf.popleft()
+
+    def _get_rolling_1m_base_price(
+        self,
+        instrument_token: int,
+        now: datetime,
+        option_bars_1m: Sequence[Bar1m],
+        using_live: bool,
+    ) -> Tuple[Optional[float], str]:
+        """
+        Look up price ~1 minute (`spike_window_seconds`) ago from live rolling samples,
+        falling back cleanly to closed 1m bars on startup/tests.
+        """
+        buf = self._rolling_prices.get(instrument_token)
+        if buf:
+            target_ts = now - timedelta(seconds=self._cfg.spike_window_seconds)
+            min_ts = target_ts - timedelta(seconds=20)
+            max_ts = target_ts + timedelta(seconds=15)
+            best_px: Optional[float] = None
+            best_diff = float("inf")
+            for ts, px in buf:
+                if min_ts <= ts <= max_ts:
+                    diff = abs((ts - target_ts).total_seconds())
+                    if diff < best_diff:
+                        best_diff = diff
+                        best_px = px
+            if best_px is not None:
+                return best_px, "rolling_60s"
+
+        if using_live and len(option_bars_1m) >= 1:
+            return float(option_bars_1m[-1].close), "prev_1m_bar"
+        if not using_live and len(option_bars_1m) >= 2:
+            return float(option_bars_1m[-2].close), "prev_1m_bar"
+        return None, "no_1m_base"
+
+    def evaluate_momentum_spike(
+        self,
+        spec: UnderlyingSpec,
+        snapshot: OptionChainSnapshot,
+        candidates: Sequence[OptionQuote],
+        option_bars_by_token: Dict[int, Sequence[Bar1m]],
+        now: Optional[datetime] = None,
+        live_ltp_by_token: Optional[Dict[int, float]] = None,
+    ) -> Optional[TradeSignal]:
+        """
+        Scan CE & PE options within spot strike range whose 1m-ago base price was `20-80`,
+        triggering Market entry if rolling 1m gain hits tiered % (50/40/30%) and price > 10 EMA.
+        """
+        eval_now = now or snapshot.timestamp
+        if not candidates:
+            self.last_diagnostic = (
+                f"MomentumSpike: No liquid CE/PE in spot range/price band (Spot={snapshot.spot_price:.1f})"
+            )
+            return None
+
+        best_choice: Optional[Tuple[float, OptionQuote, float, float, float, float, float, str]] = None
+        rejections: list[str] = []
+
+        for contract in candidates:
+            opt_bars = option_bars_by_token.get(contract.instrument_token, [])
+            if len(opt_bars) < 10:
+                rejections.append(f"{contract.tradingsymbol}:Warmup({len(opt_bars)}<10)")
+                continue
+
+            live_px = (live_ltp_by_token or {}).get(contract.instrument_token)
+            using_live = live_px is not None and live_px > 0
+            cur_price = (
+                float(live_px)
+                if using_live
+                else (contract.ltp if contract.ltp > 0 else float(opt_bars[-1].close))
+            )
+            if cur_price <= 0:
+                continue
+
+            base_px, base_src = self._get_rolling_1m_base_price(
+                contract.instrument_token, eval_now, opt_bars, using_live
+            )
+            if base_px is None or base_px <= 0:
+                rejections.append(f"{contract.tradingsymbol}:Waiting1mBase")
+                continue
+
+            req_pct = self.required_spike_pct_for_base(base_px, self._cfg)
+            if req_pct is None:
+                rejections.append(f"{contract.tradingsymbol}:Base({base_px:.1f} outside 20-80)")
+                continue
+
+            move_pct = ((cur_price - base_px) / base_px) * 100.0
+            if move_pct < req_pct:
+                rejections.append(
+                    f"{contract.tradingsymbol}:{move_pct:.1f}%<{req_pct:.0f}%@{base_px:.1f}"
+                )
+                continue
+
+            ema10 = ema_series([b.close for b in opt_bars], 10)[-1]
+            entry_price = round(contract.ask if contract.ask > 0 else cur_price, 2)
+            if self._cfg.require_entry_above_ema10 and entry_price <= ema10:
+                rejections.append(f"{contract.tradingsymbol}:<=EMA10({entry_price:.1f}<={ema10:.1f})")
+                continue
+
+            excess = move_pct - req_pct
+            if best_choice is None or excess > best_choice[0]:
+                best_choice = (
+                    excess,
+                    contract,
+                    entry_price,
+                    ema10,
+                    base_px,
+                    move_pct,
+                    req_pct,
+                    base_src,
+                )
+
+        if best_choice is None:
+            self.last_diagnostic = f"MomentumSpike | {', '.join(rejections[:8])}"
+            return None
+
+        _, contract, entry_price, ema10, base_px, move_pct, req_pct, base_src = best_choice
+        direction = (
+            SignalDirection.BULLISH_CE
+            if contract.option_type == OptionType.CE
+            else SignalDirection.BEARISH_PE
+        )
+        stop_loss = round_to_tick(max(0.5, ema10))
+        tp_target = round_to_tick(entry_price * (1.0 + self._cfg.partial_tp_trigger_pct / 100.0))
+        confidence = min(1.0, round(0.60 + max(0.0, move_pct - req_pct) / 100.0, 3))
+        reason = (
+            f"Spike1m={move_pct:.1f}%>={req_pct:.0f}% ({base_px:.2f}->{entry_price:.2f}); "
+            f"SL=EMA10({stop_loss:.2f})"
+        )
+        self.last_diagnostic = f"SIGNAL={contract.tradingsymbol} | {reason}"
+        return TradeSignal(
+            underlying=spec.symbol,
+            direction=direction,
+            option_type=contract.option_type,
+            contract=contract,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            target=tp_target,
+            confidence=confidence,
+            reason=reason,
+            timestamp=eval_now,
+            metadata={
+                "spot": snapshot.spot_price,
+                "base_price_1m": round(base_px, 2),
+                "base_source": base_src,
+                "move_pct": round(move_pct, 2),
+                "required_pct": req_pct,
+                "opt_ema10": round(ema10, 2),
+            },
+        )
 
     def evaluate(
         self,
@@ -604,6 +776,69 @@ class OptionBuyingStrategy:
         current_ltp: float,
         option_bars_1m: Sequence[Bar1m],
     ) -> Optional[str]:
+        """Dispatch exit check according to configured `exit_mode`."""
+        if self._cfg.exit_mode.upper() == "INR_PROFIT_STAIRCASE":
+            return self._check_exit_inr_staircase(position, current_ltp, option_bars_1m)
+        return self._check_exit_chandelier(position, current_ltp, option_bars_1m)
+
+    def _check_exit_inr_staircase(
+        self,
+        position: Position,
+        current_ltp: float,
+        option_bars_1m: Sequence[Bar1m],
+    ) -> Optional[str]:
+        """
+        INR Profit-Staircase SL & 20 EMA Switch:
+        - Initial SL: Option 1m EMA(10) (set at entry)
+        - >= 1000 INR profit: SL moves to cost + brokerage breakeven
+        - > 2000 INR profit: SL locks +500 INR + brokerage, and +500 per +1000 INR profit
+        - > 5000 INR profit (or post-70% runner): SL = max(already locked SL, step SL, 1m EMA(20))
+        """
+        position.current_price = current_ltp
+        if current_ltp > position.highest_price:
+            position.highest_price = current_ltp
+
+        qty = max(1, position.quantity)
+        peak_gross_inr = (position.highest_price - position.entry_price) * qty
+        be_sl = brokerage_plus_profit_price(position.entry_price, qty, 0.0)
+
+        if peak_gross_inr >= self._cfg.profit_breakeven_inr:
+            position.trailing_active = True
+            if be_sl > position.stop_loss:
+                position.stop_loss = be_sl
+
+        if peak_gross_inr > self._cfg.profit_trail_start_inr:
+            steps = int(peak_gross_inr // self._cfg.profit_trail_step_inr) - 1
+            locked_inr = max(1, steps) * self._cfg.profit_trail_lock_inr
+            step_sl = brokerage_plus_profit_price(position.entry_price, qty, locked_inr)
+            if step_sl > position.stop_loss:
+                position.stop_loss = step_sl
+
+        if (
+            peak_gross_inr > self._cfg.profit_ema20_switch_inr or position.partial_profit_booked
+        ) and len(option_bars_1m) >= 20:
+            ema20 = ema_series([b.close for b in option_bars_1m], 20)[-1]
+            ema20_sl = round_to_tick(max(0.5, ema20))
+            if ema20_sl > position.stop_loss:
+                position.stop_loss = ema20_sl
+
+        if current_ltp <= position.stop_loss:
+            if position.stop_loss > be_sl:
+                return "TRAILING_SL"
+            if position.trailing_active or (
+                position.entry_price > 0 and position.stop_loss >= position.entry_price
+            ):
+                return "BREAKEVEN_SL"
+            return "STOP_LOSS"
+
+        return None
+
+    def _check_exit_chandelier(
+        self,
+        position: Position,
+        current_ltp: float,
+        option_bars_1m: Sequence[Bar1m],
+    ) -> Optional[str]:
         """
         Three-phase exit & trailing management:
         1. Phase 1 (0% to < Breakeven trigger): HWM trails by min(stop_loss_pct%, max_stop_loss_pts).
@@ -716,8 +951,15 @@ class OptionBuyingStrategy:
         cur_gain_pct = ((current_ltp - position.entry_price) / position.entry_price) * 100.0
         if cur_gain_pct < self._cfg.partial_tp_trigger_pct:
             return None
-        half_lots = max(1, (position.quantity // position.lot_size) // 2)
-        sell_qty = min(position.quantity - position.lot_size, half_lots * position.lot_size)
+        total_lots = position.quantity // position.lot_size
+        if total_lots < 2:
+            return None
+        if self._cfg.partial_tp_book_pct > 0:
+            target_lots = math.ceil(total_lots * (self._cfg.partial_tp_book_pct / 100.0))
+        else:
+            target_lots = total_lots // 2
+        book_lots = min(total_lots - 1, max(1, target_lots))
+        sell_qty = book_lots * position.lot_size
         return sell_qty if sell_qty > 0 else None
 
     def evaluate_ob_position_management(

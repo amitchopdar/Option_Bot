@@ -117,7 +117,7 @@ class RiskManager:
         if entry <= 0:
             return 0, "Invalid option price"
 
-        lots = max(1, self._cfg.lots_per_trade)
+        lots = max(1, self._cfg.lots_by_underlying.get(spec.symbol, self._cfg.lots_per_trade))
         qty = lots * lot_size
         if qty > spec.freeze_qty:
             max_freeze_lots = max(1, spec.freeze_qty // lot_size)

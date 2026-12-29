@@ -14,9 +14,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from .config import BotConfig, UnderlyingSpec
-from .execution import ExecutionEngine, brokerage_plus_profit_price
+from .execution import ExecutionEngine
 from .kite_adapter import BrokerClient, KiteConnectClient, SimulatedMarketFeed
-from .models import ArmedTrigger, Bar1m, Bar5m, BotMode, OptionChainSnapshot, OptionType, Position, TradeSignal
+from .models import ArmedTrigger, Bar1m, BotMode, OptionChainSnapshot, OptionType, Position, TradeSignal
 from .notifier import Notifier, NullNotifier, TelegramNotifier
 from .option_chain import OptionChainAnalyzer, is_expiry_or_minus_one_day
 from .risk import RiskManager
@@ -778,7 +778,6 @@ class TradingBot:
                         else self._broker.get_quote_ltp(pos.exchange, pos.tradingsymbol)
                     )
                     pos_opt_bars: Sequence[Bar1m] = []
-                    pos_opt_bars_5m: Sequence[Bar5m] = []
                     tok = self._sync_ws_position_watch(
                         pos, quote.instrument_token if quote is not None else None
                     )
@@ -794,21 +793,6 @@ class TradingBot:
                             pos.tradingsymbol,
                             lookback_bars=60,
                         )
-                        if pos.partial_profit_booked:
-                            try:
-                                pos_opt_bars_5m = self._broker.get_5m_bars(
-                                    tok,
-                                    pos.exchange,
-                                    pos.tradingsymbol,
-                                    lookback_days=5,
-                                    now_ist=to_ist(now),
-                                )
-                            except Exception as exc:
-                                self._log.warning(
-                                    "5m option bars fetch failed for %s: %s",
-                                    pos.tradingsymbol,
-                                    exc,
-                                )
                         forming_bar = self._broker.get_forming_1m_bar(tok)
                         opened_min = pos.opened_at.replace(second=0, microsecond=0)
                         now_min = now.replace(second=0, microsecond=0)
@@ -836,9 +820,7 @@ class TradingBot:
                         if ltp > pos.highest_price:
                             pos.highest_price = ltp
                     else:
-                        exit_reason = self._strategy.check_exit(
-                            pos, ltp, pos_opt_bars, option_bars_5m=pos_opt_bars_5m
-                        )
+                        exit_reason = self._strategy.check_exit(pos, ltp, pos_opt_bars)
 
                     if exit_reason:
                         order = self._execution.close_position(pos, ltp, exit_reason, now=now)
@@ -861,10 +843,6 @@ class TradingBot:
                             )
                             if tp_stage == 1:
                                 pos.partial_profit_booked = True
-                                pos.trailing_active = True
-                                be_sl = brokerage_plus_profit_price(pos.entry_price, pos.quantity, 0.0)
-                                if be_sl > pos.stop_loss:
-                                    pos.stop_loss = be_sl
                             else:
                                 pos.tp2_profit_booked = True
                             self._storage.log_order(tp_ord, self._cfg.mode.value)

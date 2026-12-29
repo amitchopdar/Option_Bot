@@ -13,7 +13,6 @@ from zerodha_bot.indicators import (
 )
 from zerodha_bot.models import (
     Bar1m,
-    Bar5m,
     FuturesContract,
     OptionChainSnapshot,
     OptionQuote,
@@ -678,12 +677,10 @@ def test_expiry_filter_and_spot_range_spike_candidates() -> None:
         "BANKNIFTY": 1100.0,
     }
     assert cfg.risk.min_margin_buffer_inr == 1_000.0
-    assert cfg.strategy.partial_tp_trigger_pct == 50.0
+    assert cfg.strategy.partial_tp_trigger_pct == 100.0
     assert cfg.strategy.partial_tp_book_pct == 50.0
-    assert cfg.strategy.partial_tp2_trigger_pct == 80.0
+    assert cfg.strategy.partial_tp2_trigger_pct == 120.0
     assert cfg.strategy.partial_tp2_book_pct == 50.0
-    assert cfg.strategy.runner_min_lots == 2
-    assert cfg.strategy.runner_trail_timeframe == "5m"
 
     # Expiry day, Expiry - 1 day, and Friday -> Monday expiry
     assert is_expiry_or_minus_one_day(date(2026, 12, 29), date(2026, 12, 29)) is True
@@ -897,48 +894,60 @@ def test_inr_profit_staircase_20ema_and_70pct_partial_tp() -> None:
         entry_order_id="ORD-STAIR",
     )
 
-    # Profit = 1040 (< 1500): SL remains at initial 10 EMA (42.0)
+    # Profit = 2080 (< 2500): SL remains at initial 10 EMA (42.0)
     bars_20 = _make_bars_from_closes([45.0] * 20)
-    assert strat.check_exit(pos, 54.0, bars_20) is None
+    assert strat.check_exit(pos, 58.0, bars_20) is None
     assert pos.trailing_active is False
     assert pos.stop_loss == 42.0
 
-    # Profit = 1560 (>= 1500): SL moves to cost + brokerage (>= 0 net PnL at SL)
-    assert strat.check_exit(pos, 56.0, bars_20) is None
+    # Profit = 2600 (>= 2500): SL moves to cost + brokerage (>= 0 net PnL at SL)
+    assert strat.check_exit(pos, 60.0, bars_20) is None
     assert pos.trailing_active is True
     assert pos.stop_loss > 50.0
     net_be = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
     assert net_be >= 0.0
 
-    # Profit = 2600 (> 2500): SL locks +500 + brokerage
-    assert strat.check_exit(pos, 60.0, bars_20) is None
+    # Profit = 3640 (> 3500, < 4500): SL locks +500 + brokerage
+    assert strat.check_exit(pos, 64.0, bars_20) is None
     net_500 = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
     assert 500.0 <= net_500 < 1000.0
 
-    # Profit = 3640 (< 4500): stays locked at +500 + brokerage (requires +2000 step to 4500)
-    assert strat.check_exit(pos, 64.0, bars_20) is None
+    # Profit = 4160 (< 4500): stays locked at +500 + brokerage (requires +1000 step above 3500)
+    assert strat.check_exit(pos, 66.0, bars_20) is None
     net_still_500 = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
     assert 500.0 <= net_still_500 < 1000.0
 
-    # Profit = 4680 (>= 4500): SL steps up to +1000 + brokerage when 1m EMA(20) (45.0) is lower
+    # Profit = 4680 (> 4500, < 5500): SL steps up to +1000 + brokerage
     assert strat.check_exit(pos, 68.0, bars_20) is None
     net_1000 = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
     assert 1000.0 <= net_1000 < 1500.0
 
-    # At profit = 6760 (>= 6500) with 1m EMA(20) (66.0) above step SL: SL jumps to max(locked SL, 1m EMA20) = 66.0!
+    # Profit = 5720 (> 5500): SL steps up to +1500 + brokerage when 20 EMA (45.0) is lower
+    assert strat.check_exit(pos, 72.0, bars_20) is None
+    net_1500 = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
+    assert 1500.0 <= net_1500 < 2000.0
+
+    # At profit = 7800 (> 7500) with 20 EMA still below step SL: steps up to +2500 + brokerage;
+    # when 20 EMA (66.0) is higher, SL jumps to max(locked SL, 20 EMA) = 66.0!
+    assert strat.check_exit(pos, 80.0, bars_20) is None
+    net_2500 = (pos.stop_loss - pos.entry_price) * pos.quantity - estimate_zerodha_option_charges(50.0, pos.stop_loss, 260)
+    assert net_2500 >= 2500.0
+
     bars_20_high = _make_bars_from_closes([66.0] * 25)
-    assert strat.check_exit(pos, 76.0, bars_20_high) is None
+    assert strat.check_exit(pos, 80.0, bars_20_high) is None
     assert pos.stop_loss == 66.0
 
-    # At +50% (75.0): TP1 books ceil(4 * 0.50) = 2 lots (130 of 260), preserving 2 runner lots (130)
-    assert strat.check_partial_tp(pos, 75.0) == 130
+    # At +100% (100.0): TP1 books ceil(4 * 0.50) = 2 lots (130 of 260), leaving 2 lots (130)
+    assert strat.check_partial_tp(pos, 100.0) == 130
     pos.quantity = 130
     pos.partial_profit_booked = True
 
-    # At +80% (90.0): NIFTY already at runner_min_lots=2 -> TP2 does NOT trim further
-    assert strat.check_partial_tp2(pos, 90.0) is None
+    # At +120% (110.0): TP2 books ceil(2 * 0.50) = 1 lot (65 of 130), leaving 1 lot (65)
+    assert strat.check_partial_tp2(pos, 110.0) == 65
+    pos.quantity = 65
+    pos.tp2_profit_booked = True
 
-    # Verify SENSEX/BANKNIFTY 6-lot Core+Runner: 3 lots @ +50%, then 1 lot @ +80%, leaving 2 runner lots!
+    # Verify SENSEX/BANKNIFTY 6-lot two-stage rounding: ceil(6*0.5)=3 lots @ +100%, ceil(3*0.5)=2 lots @ +120%, leaving 1 lot!
     pos_bn = Position(
         position_id="POS-BN",
         underlying="BANKNIFTY",
@@ -951,27 +960,25 @@ def test_inr_profit_staircase_20ema_and_70pct_partial_tp() -> None:
         lot_size=30,
         initial_quantity=180,
         entry_price=50.0,
-        current_price=75.0,
+        current_price=100.0,
         stop_loss=60.0,
-        target=75.0,
-        highest_price=75.0,
+        target=100.0,
+        highest_price=100.0,
         trailing_active=True,
         opened_at=datetime(2026, 12, 28, 10, 0),
         entry_order_id="ORD-BN",
     )
-    assert strat.check_partial_tp(pos_bn, 75.0) == 90  # 3 lots of 30 booked, 3 remain
+    assert strat.check_partial_tp(pos_bn, 100.0) == 90  # 3 lots of 30 booked, 3 remain
     pos_bn.quantity = 90
     pos_bn.partial_profit_booked = True
-    assert strat.check_partial_tp2(pos_bn, 90.0) == 30  # 1 lot of 30 booked, 2 runner lots (60) remain!
+    assert strat.check_partial_tp2(pos_bn, 110.0) == 60  # 2 lots of 30 booked, 1 lot (30) remains!
 
-    # Post-TP1 runners ignore tight 1m EMA(20) (e.g. 85.0) and trail ONLY via 5m EMA(20) without moving SL down
-    bars_5m_low = [Bar5m(datetime(2026, 12, 28, 9, 15) + timedelta(minutes=5 * i), 60.0, 60.5, 59.5, 60.0, 1000) for i in range(25)]
-    assert strat.check_exit(pos, 95.0, _make_bars_from_closes([85.0] * 25), option_bars_5m=bars_5m_low) is None
-    assert pos.stop_loss == 66.0  # 1m EMA(20)=85 did NOT prematurely tighten runner SL!
-    bars_5m_high = [Bar5m(datetime(2026, 12, 28, 9, 15) + timedelta(minutes=5 * i), 74.0, 74.5, 73.5, 74.0, 1000) for i in range(25)]
-    assert strat.check_exit(pos, 98.0, _make_bars_from_closes([60.0] * 25), option_bars_5m=bars_5m_high) is None
+    # Remaining 1 NIFTY lot keeps max(locked SL, 20 EMA) without ever moving SL down
+    assert strat.check_exit(pos, 95.0, _make_bars_from_closes([60.0] * 25)) is None
+    assert pos.stop_loss == 66.0
+    assert strat.check_exit(pos, 98.0, _make_bars_from_closes([74.0] * 25)) is None
     assert pos.stop_loss == 74.0
-    assert strat.check_exit(pos, 73.5, _make_bars_from_closes([60.0] * 25), option_bars_5m=bars_5m_high) == "TRAILING_SL"
+    assert strat.check_exit(pos, 73.5, _make_bars_from_closes([74.0] * 25)) == "TRAILING_SL"
 
 
 def test_bot_expiry_filter_and_multi_index_margin_gate(tmp_path: Path) -> None:
@@ -1089,18 +1096,18 @@ def test_bot_expiry_filter_and_multi_index_margin_gate(tmp_path: Path) -> None:
         assert len(entry_orders) == 2 and len(sl_orders) == 2
         assert all(s.trigger_price == 60.0 for s in sl_orders)
 
-        # At +50% (117.0): TP1 books ceil(4*0.5)=2 NIFTY lots (rem 130) and ceil(6*0.5)=3 SENSEX lots (rem 60)
-        broker.ltp_ce = {"NIFTY": 117.0, "SENSEX": 117.0, "BANKNIFTY": 60.0}
+        # At +100% (156.0): TP1 books ceil(4*0.5)=2 NIFTY lots (rem 130) and ceil(6*0.5)=3 SENSEX lots (rem 60)
+        broker.ltp_ce = {"NIFTY": 156.0, "SENSEX": 156.0, "BANKNIFTY": 60.0}
         bot.run_cycle(override_now=datetime(2026, 12, 28, 10, 2, 0))
         qty_by_sym = {p.underlying: p.quantity for p in bot.open_positions}
         assert qty_by_sym == {"NIFTY": 130, "SENSEX": 60}
 
-        # At +80% (140.4): NIFTY keeps 2 runner lots (130); SENSEX books 1 lot leaving 2 runner lots (40)!
-        broker.ltp_ce = {"NIFTY": 140.4, "SENSEX": 140.4, "BANKNIFTY": 60.0}
+        # At +120% (171.6): TP2 books ceil(2*0.5)=1 NIFTY lot (rem 65=1 lot) and ceil(3*0.5)=2 SENSEX lots (rem 20=1 lot)
+        broker.ltp_ce = {"NIFTY": 171.6, "SENSEX": 171.6, "BANKNIFTY": 60.0}
         bot.run_cycle(override_now=datetime(2026, 12, 28, 10, 3, 0))
         qty_by_sym_after = {p.underlying: p.quantity for p in bot.open_positions}
-        assert qty_by_sym_after == {"NIFTY": 130, "SENSEX": 40}
-        assert broker.modified_qtys[-1][1] == 40
+        assert qty_by_sym_after == {"NIFTY": 65, "SENSEX": 20}
+        assert [q for _, q in broker.modified_qtys[-2:]] == [65, 20]
     finally:
         bot.close()
 

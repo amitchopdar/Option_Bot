@@ -656,10 +656,13 @@ def test_dual_side_stage2_allows_ce_even_when_pcr_bearish() -> None:
 
 
 def test_expiry_filter_and_spot_range_spike_candidates() -> None:
+    from datetime import time
+
     from zerodha_bot.config import load_config
     from zerodha_bot.option_chain import OptionChainAnalyzer, is_expiry_or_minus_one_day
 
     cfg = load_config()
+    assert cfg.market_open_time == time(9, 15)
     assert cfg.underlyings == ["BANKNIFTY", "NIFTY", "SENSEX"]
     assert cfg.poll_interval_seconds == 5
     assert cfg.risk.max_open_positions == 3

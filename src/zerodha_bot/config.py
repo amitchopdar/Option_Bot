@@ -201,7 +201,7 @@ class BotConfig:
     kite_api_secret: str = ""
     kite_access_token: str = ""
     poll_interval_seconds: int = 5
-    market_open_time: time = time(9, 20)
+    market_open_time: time = time(9, 15)
     no_new_entry_after: time = time(15, 30)
     square_off_time: time = time(15, 39)
     eod_report_time: time = time(15, 41)
@@ -466,7 +466,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         kite_api_secret=get_str("KITE_API_SECRET", ""),
         kite_access_token=get_str("KITE_ACCESS_TOKEN", ""),
         poll_interval_seconds=get_int("POLL_INTERVAL_SECONDS", 5),
-        market_open_time=_parse_time(get_str("MARKET_OPEN_TIME", "09:20"), time(9, 20)),
+        market_open_time=_parse_time(get_str("MARKET_OPEN_TIME", "09:15"), time(9, 15)),
         no_new_entry_after=_parse_time(get_str("NO_NEW_ENTRY_AFTER", "15:30"), time(15, 30)),
         square_off_time=_parse_time(get_str("SQUARE_OFF_TIME", "15:39"), time(15, 39)),
         eod_report_time=_parse_time(get_str("EOD_REPORT_TIME", "15:41"), time(15, 41)),

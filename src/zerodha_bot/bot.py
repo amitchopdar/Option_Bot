@@ -515,7 +515,7 @@ class TradingBot:
             url = self._get_login_url()
             self._notifier.send(
                 f"MORNING LOGIN {now.date().isoformat()}",
-                f"Daily Zerodha token refresh needed before 09:20 IST.\n\n1. Tap to log in:\n{url}\n\n"
+                f"Daily Zerodha token refresh needed before 09:15 IST.\n\n1. Tap to log in:\n{url}\n\n"
                 "2. Paste the FULL redirect URL right back in this chat.",
             )
             self._morning_login_prompted_date = now.date()

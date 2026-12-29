@@ -23,6 +23,7 @@ from .kite_adapter import round_to_tick
 from .models import (
     ArmedTrigger,
     Bar1m,
+    Bar5m,
     ChainMetrics,
     OptionChainSnapshot,
     OptionQuote,
@@ -780,10 +781,13 @@ class OptionBuyingStrategy:
         position: Position,
         current_ltp: float,
         option_bars_1m: Sequence[Bar1m],
+        option_bars_5m: Optional[Sequence[Bar5m]] = None,
     ) -> Optional[str]:
         """Dispatch exit check according to configured `exit_mode`."""
         if self._cfg.exit_mode.upper() == "INR_PROFIT_STAIRCASE":
-            return self._check_exit_inr_staircase(position, current_ltp, option_bars_1m)
+            return self._check_exit_inr_staircase(
+                position, current_ltp, option_bars_1m, option_bars_5m=option_bars_5m
+            )
         return self._check_exit_chandelier(position, current_ltp, option_bars_1m)
 
     def _check_exit_inr_staircase(
@@ -791,13 +795,18 @@ class OptionBuyingStrategy:
         position: Position,
         current_ltp: float,
         option_bars_1m: Sequence[Bar1m],
+        option_bars_5m: Optional[Sequence[Bar5m]] = None,
     ) -> Optional[str]:
         """
-        INR Profit-Staircase SL & 20 EMA Switch:
+        Core + Runner INR Profit-Staircase SL:
         - Initial SL: Option 1m EMA(10) (set at entry)
-        - >= 2500 INR profit: SL moves to cost + brokerage breakeven
-        - > 3500 INR profit: SL locks +500 INR + brokerage, and +500 per +2000 INR profit
-        - > 5000 INR profit (or post-TP1 runner): SL = max(already locked SL, step SL, 1m EMA(20))
+        - Before TP1:
+          - >= 1500 INR profit: SL moves to cost + brokerage breakeven
+          - > 2500 INR profit: SL locks +500 INR + brokerage, and +500 per +2000 INR profit
+          - > 5000 INR profit: SL = max(already locked SL, step SL, 1m EMA(20))
+        - Post-TP1 Runner:
+          - Keeps at least Cost + Brokerage BE (never moves SL down)
+          - Trails runner lot(s) via max(locked SL, 5m EMA(20)) (or 1m EMA(20) if configured)
         """
         position.current_price = current_ltp
         if current_ltp > position.highest_price:
@@ -807,26 +816,40 @@ class OptionBuyingStrategy:
         peak_gross_inr = (position.highest_price - position.entry_price) * qty
         be_sl = brokerage_plus_profit_price(position.entry_price, qty, 0.0)
 
-        if peak_gross_inr >= self._cfg.profit_breakeven_inr:
+        if not position.partial_profit_booked:
+            if peak_gross_inr >= self._cfg.profit_breakeven_inr:
+                position.trailing_active = True
+                if be_sl > position.stop_loss:
+                    position.stop_loss = be_sl
+
+            if peak_gross_inr > self._cfg.profit_trail_start_inr:
+                step_inr = max(1.0, self._cfg.profit_trail_step_inr)
+                steps = 1 + int((peak_gross_inr - self._cfg.profit_trail_start_inr) // step_inr)
+                locked_inr = max(1, steps) * self._cfg.profit_trail_lock_inr
+                step_sl = brokerage_plus_profit_price(position.entry_price, qty, locked_inr)
+                if step_sl > position.stop_loss:
+                    position.stop_loss = step_sl
+
+            if peak_gross_inr > self._cfg.profit_ema20_switch_inr and len(option_bars_1m) >= 20:
+                ema20 = ema_series([b.close for b in option_bars_1m], 20)[-1]
+                ema20_sl = round_to_tick(max(0.5, ema20))
+                if ema20_sl > position.stop_loss:
+                    position.stop_loss = ema20_sl
+        else:
             position.trailing_active = True
             if be_sl > position.stop_loss:
                 position.stop_loss = be_sl
-
-        if peak_gross_inr > self._cfg.profit_trail_start_inr:
-            step_inr = max(1.0, self._cfg.profit_trail_step_inr)
-            steps = 1 + int((peak_gross_inr - self._cfg.profit_trail_start_inr) // step_inr)
-            locked_inr = max(1, steps) * self._cfg.profit_trail_lock_inr
-            step_sl = brokerage_plus_profit_price(position.entry_price, qty, locked_inr)
-            if step_sl > position.stop_loss:
-                position.stop_loss = step_sl
-
-        if (
-            peak_gross_inr > self._cfg.profit_ema20_switch_inr or position.partial_profit_booked
-        ) and len(option_bars_1m) >= 20:
-            ema20 = ema_series([b.close for b in option_bars_1m], 20)[-1]
-            ema20_sl = round_to_tick(max(0.5, ema20))
-            if ema20_sl > position.stop_loss:
-                position.stop_loss = ema20_sl
+            if self._cfg.runner_trail_timeframe.lower() == "5m":
+                if option_bars_5m and len(option_bars_5m) >= 20:
+                    ema20_5m = ema_series([b.close for b in option_bars_5m], 20)[-1]
+                    ema20_5m_sl = round_to_tick(max(0.5, ema20_5m))
+                    if ema20_5m_sl > position.stop_loss:
+                        position.stop_loss = ema20_5m_sl
+            elif len(option_bars_1m) >= 20:
+                ema20_1m = ema_series([b.close for b in option_bars_1m], 20)[-1]
+                ema20_1m_sl = round_to_tick(max(0.5, ema20_1m))
+                if ema20_1m_sl > position.stop_loss:
+                    position.stop_loss = ema20_1m_sl
 
         if current_ltp <= position.stop_loss:
             if position.stop_loss > be_sl:
@@ -947,28 +970,32 @@ class OptionBuyingStrategy:
         current_ltp: float,
         trigger_pct: float,
         book_pct: float,
+        min_remaining_lots: int = 1,
     ) -> Optional[int]:
-        """Compute rounded-up lot sell quantity for a partial TP stage, leaving >= 1 lot."""
+        """Compute rounded-up lot sell quantity for a partial TP stage, preserving runner lots."""
         if (
             trigger_pct <= 0
             or position.entry_price <= 0
             or position.lot_size <= 0
-            or position.quantity < position.lot_size * 2
         ):
+            return None
+        init_lots = (position.initial_quantity or position.quantity) // position.lot_size
+        keep_lots = max(1, min(min_remaining_lots, max(1, init_lots - 1)))
+        if position.quantity < position.lot_size * (keep_lots + 1):
             return None
         cur_gain_pct = ((current_ltp - position.entry_price) / position.entry_price) * 100.0
         if cur_gain_pct < trigger_pct:
             return None
         total_lots = position.quantity // position.lot_size
-        if total_lots < 2:
+        if total_lots <= keep_lots:
             return None
         target_lots = math.ceil(total_lots * (book_pct / 100.0)) if book_pct > 0 else (total_lots // 2)
-        book_lots = min(total_lots - 1, max(1, target_lots))
+        book_lots = min(total_lots - keep_lots, max(1, target_lots))
         sell_qty = book_lots * position.lot_size
         return sell_qty if sell_qty > 0 else None
 
     def check_partial_tp(self, position: Position, current_ltp: float) -> Optional[int]:
-        """Return partial sell qty for TP1 (e.g., ceil(lots * 50%) at +100%)."""
+        """Return partial sell qty for TP1 (e.g., ceil(lots * 50%) at +50%)."""
         if position.partial_profit_booked:
             return None
         return self._calc_partial_sell_qty(
@@ -976,10 +1003,11 @@ class OptionBuyingStrategy:
             current_ltp,
             self._cfg.partial_tp_trigger_pct,
             self._cfg.partial_tp_book_pct,
+            min_remaining_lots=self._cfg.runner_min_lots,
         )
 
     def check_partial_tp2(self, position: Position, current_ltp: float) -> Optional[int]:
-        """Return partial sell qty for TP2 (e.g., ceil(remaining_lots * 50%) at +120%)."""
+        """Return partial sell qty for TP2 at +80%, keeping `runner_min_lots`."""
         if not position.partial_profit_booked or position.tp2_profit_booked:
             return None
         return self._calc_partial_sell_qty(
@@ -987,6 +1015,7 @@ class OptionBuyingStrategy:
             current_ltp,
             self._cfg.partial_tp2_trigger_pct,
             self._cfg.partial_tp2_book_pct,
+            min_remaining_lots=self._cfg.runner_min_lots,
         )
 
     def evaluate_ob_position_management(

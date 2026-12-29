@@ -153,6 +153,15 @@ class BrokerClient(ABC):
     def find_order_by_tag(self, tag: str) -> Optional[OrderResult]:
         """Lookup a recently placed order by tag for idempotency."""
 
+    def find_latest_exit_fill(
+        self,
+        tradingsymbol: str,
+        since: Optional[datetime] = None,
+        target_qty: int = 0,
+    ) -> Optional[OrderResult]:
+        """Lookup VWAP of recent COMPLETE SELL orders (e.g. manual exit in Kite)."""
+        return None
+
     @abstractmethod
     def get_net_positions(self) -> Dict[str, int]:
         """Return map of tradingsymbol -> net open quantity from broker."""
@@ -827,6 +836,76 @@ class KiteConnectClient(BrokerClient):
                 oid = str(row.get("order_id") or "")
                 return self.get_order_status(oid)
         return None
+
+    def find_latest_exit_fill(
+        self,
+        tradingsymbol: str,
+        since: Optional[datetime] = None,
+        target_qty: int = 0,
+    ) -> Optional[OrderResult]:
+        """Lookup actual COMPLETE manual/external SELL fills for `tradingsymbol` since `since`."""
+        try:
+            all_orders = self._retry_read(self._kite.orders)
+        except Exception:
+            return None
+
+        since_cutoff = (since - timedelta(seconds=5)) if since is not None else None
+        matched_rows: List[Dict[str, Any]] = []
+        for row in reversed(all_orders):
+            if str(row.get("tradingsymbol") or "") != tradingsymbol:
+                continue
+            if str(row.get("transaction_type") or "").upper() != "SELL":
+                continue
+            if str(row.get("status") or "").upper() != "COMPLETE":
+                continue
+            tag = str(row.get("tag") or "")
+            if tag.startswith("zb_p_"):
+                continue
+            avg_px = float(row.get("average_price") or row.get("price") or 0.0)
+            filled_qty = int(row.get("filled_quantity") or row.get("quantity") or 0)
+            if avg_px <= 0 or filled_qty <= 0:
+                continue
+            raw_ts = row.get("order_timestamp") or row.get("exchange_timestamp")
+            row_ts: Optional[datetime] = None
+            if isinstance(raw_ts, datetime):
+                row_ts = to_ist(raw_ts).replace(tzinfo=None) if raw_ts.tzinfo else raw_ts
+            elif isinstance(raw_ts, str) and raw_ts.strip():
+                try:
+                    row_ts = datetime.fromisoformat(raw_ts.strip()[:19])
+                except ValueError:
+                    row_ts = None
+            if since_cutoff is not None and row_ts is not None and row_ts < since_cutoff:
+                continue
+            matched_rows.append(
+                {
+                    "order_id": str(row.get("order_id") or ""),
+                    "qty": filled_qty,
+                    "price": avg_px,
+                    "ts": row_ts or datetime.now(),
+                    "tag": tag,
+                }
+            )
+            if target_qty > 0 and sum(r["qty"] for r in matched_rows) >= target_qty:
+                break
+
+        if not matched_rows:
+            return None
+
+        total_qty = sum(r["qty"] for r in matched_rows)
+        vwap_px = round(sum(r["price"] * r["qty"] for r in matched_rows) / total_qty, 4)
+        latest = matched_rows[0]
+        return OrderResult(
+            order_id=latest["order_id"],
+            status=OrderStatus.COMPLETE,
+            tradingsymbol=tradingsymbol,
+            side=Side.SELL,
+            order_type=OrderType.MARKET,
+            quantity=total_qty,
+            average_price=vwap_px,
+            timestamp=latest["ts"],
+            tag=latest["tag"],
+            message="Manual/external broker exit fill",
+        )
 
     def get_net_positions(self) -> Dict[str, int]:
         pos_data = self._retry_read(self._kite.positions)

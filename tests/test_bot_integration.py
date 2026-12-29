@@ -96,7 +96,41 @@ class _FakeKiteSDK:
         return [{"order_id": order_id, "status": "COMPLETE", "average_price": 120.25, "quantity": 75}]
 
     def orders(self) -> List[Dict[str, Any]]:
-        return []
+        return [
+            {
+                "order_id": "BOT-PARTIAL-1",
+                "tradingsymbol": "NIFTY26DEC24350CE",
+                "transaction_type": "SELL",
+                "status": "COMPLETE",
+                "average_price": 150.0,
+                "filled_quantity": 65,
+                "quantity": 65,
+                "tag": "zb_p_abc123",
+                "order_timestamp": datetime(2026, 12, 29, 11, 0, 0),
+            },
+            {
+                "order_id": "MANUAL-EXIT-1",
+                "tradingsymbol": "NIFTY26DEC24350CE",
+                "transaction_type": "SELL",
+                "status": "COMPLETE",
+                "average_price": 130.0,
+                "filled_quantity": 60,
+                "quantity": 60,
+                "tag": "",
+                "order_timestamp": datetime(2026, 12, 29, 12, 10, 0),
+            },
+            {
+                "order_id": "MANUAL-EXIT-2",
+                "tradingsymbol": "NIFTY26DEC24350CE",
+                "transaction_type": "SELL",
+                "status": "COMPLETE",
+                "average_price": 135.0,
+                "filled_quantity": 120,
+                "quantity": 120,
+                "tag": "",
+                "order_timestamp": datetime(2026, 12, 29, 12, 11, 0),
+            },
+        ]
 
     def positions(self) -> Dict[str, Any]:
         return {"net": []}
@@ -155,6 +189,14 @@ def test_kite_adapter_resolves_futures_weekly_chain_and_caches_1m_warmup(tmp_pat
     )
     assert mkt_res.order_id == "KITE-ORDER-999"
     assert fake.placed_orders[-1]["market_protection"] == -1
+
+    # VWAP lookup of manual SELL orders excludes bot partial TP fills (`zb_p_`)
+    manual_fill = client.find_latest_exit_fill(
+        "NIFTY26DEC24350CE", since=datetime(2026, 12, 29, 10, 0, 0), target_qty=180
+    )
+    assert manual_fill is not None
+    assert manual_fill.quantity == 180
+    assert manual_fill.average_price == round((60 * 130.0 + 120 * 135.0) / 180, 4)
 
 
 def test_end_to_end_simulated_bot_cycle_and_eod_square_off(tmp_path: Path) -> None:

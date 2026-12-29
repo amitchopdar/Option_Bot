@@ -160,6 +160,8 @@ class TradingBot:
 
     def _compute_ws_watch_bounds(self, pos: Position) -> Tuple[float, float]:
         """Return (next_profit_milestone_ltp, stop_loss_floor) for instant WS wakeup."""
+        if pos.manual_override:
+            return 0.0, 0.0
         milestones: List[float] = []
         if self._cfg.strategy.exit_mode.upper() == "INR_PROFIT_STAIRCASE" and pos.entry_price > 0 and pos.quantity > 0:
             qty = float(pos.quantity)
@@ -645,12 +647,31 @@ class TradingBot:
                 kill_switch_active=self._risk.is_kill_switch_triggered(self._open_positions),
             )
 
-        # Reconcile live broker positions first
-        reconciled = self._execution.reconcile_live_positions(self._open_positions, now=now)
+        # Reconcile live broker positions first (safe against expired/cancelled SL order errors)
+        prev_override_ids = {p.position_id for p in self._open_positions if p.manual_override}
+        try:
+            reconciled = self._execution.reconcile_live_positions(self._open_positions, now=now)
+        except Exception as exc:
+            self._log.warning("Position reconciliation warning: %s", exc)
+            reconciled = []
         for closed_pos in reconciled:
             self._record_closed_position_event(closed_pos, closed_pos.current_price, now)
             orders_closed += 1
         self._open_positions = [p for p in self._open_positions if p.is_open]
+        for pos in self._open_positions:
+            if pos.manual_override and pos.position_id not in prev_override_ids:
+                self._storage.upsert_position(pos, self._cfg.mode.value)
+                self._sync_ws_position_watch(pos)
+                self._log.info(
+                    "MANUAL OVERRIDE [%s] %s | Broker SL removed externally; bot will NOT re-place SL or auto-exit on SL/TP.",
+                    pos.underlying,
+                    pos.tradingsymbol,
+                )
+                self._notifier.send(
+                    f"MANUAL OVERRIDE {pos.underlying}",
+                    f"Broker SL removed externally for {pos.tradingsymbol}.\n"
+                    f"Bot will NOT re-add SL or auto-exit on SL/TP until exited manually or EOD.",
+                )
 
         scanned = 0
         cycle_margin_floor: Optional[float] = None
@@ -756,6 +777,10 @@ class TradingBot:
                         exit_reason = "EOD_SQUARE_OFF"
                     elif self._risk.is_kill_switch_triggered(self._open_positions):
                         exit_reason = "DAILY_KILL_SWITCH"
+                    elif pos.manual_override:
+                        pos.current_price = ltp
+                        if ltp > pos.highest_price:
+                            pos.highest_price = ltp
                     else:
                         exit_reason = self._strategy.check_exit(pos, ltp, pos_opt_bars)
 
@@ -764,6 +789,9 @@ class TradingBot:
                         self._storage.log_order(order, self._cfg.mode.value)
                         self._record_closed_position_event(pos, ltp, now)
                         orders_closed += 1
+                    elif pos.manual_override:
+                        self._sync_ws_position_watch(pos, tok)
+                        self._storage.upsert_position(pos, self._cfg.mode.value)
                     else:
                         for tp_stage, tp_label, tp_fn in (
                             (1, "TP1", self._strategy.check_partial_tp),

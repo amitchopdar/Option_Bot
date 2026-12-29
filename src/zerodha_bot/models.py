@@ -258,6 +258,7 @@ class Position:
     tp2_profit_booked: bool = False
     partial_realized_pnl: float = 0.0
     broker_sl_order_id: Optional[str] = None
+    manual_override: bool = False
     reason: str = ""
     closed_at: Optional[datetime] = None
     exit_price: Optional[float] = None

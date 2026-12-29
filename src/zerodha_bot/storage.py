@@ -125,6 +125,7 @@ class BotStorage:
                     highest_price REAL NOT NULL,
                     trailing_active INTEGER NOT NULL,
                     broker_sl_order_id TEXT,
+                    manual_override INTEGER NOT NULL DEFAULT 0,
                     opened_at TEXT NOT NULL,
                     entry_order_id TEXT NOT NULL,
                     reason TEXT NOT NULL,
@@ -147,6 +148,7 @@ class BotStorage:
                 "partial_profit_booked": "ALTER TABLE positions ADD COLUMN partial_profit_booked INTEGER NOT NULL DEFAULT 0;",
                 "tp2_profit_booked": "ALTER TABLE positions ADD COLUMN tp2_profit_booked INTEGER NOT NULL DEFAULT 0;",
                 "partial_realized_pnl": "ALTER TABLE positions ADD COLUMN partial_realized_pnl REAL NOT NULL DEFAULT 0.0;",
+                "manual_override": "ALTER TABLE positions ADD COLUMN manual_override INTEGER NOT NULL DEFAULT 0;",
             }
             for col, ddl in migrations.items():
                 if col not in existing_cols:
@@ -298,9 +300,9 @@ class BotStorage:
                     strike, option_type, quantity, lot_size,
                     initial_quantity, partial_profit_booked, tp2_profit_booked, partial_realized_pnl,
                     entry_price, current_price, stop_loss, target, highest_price, trailing_active,
-                    broker_sl_order_id, opened_at, entry_order_id, reason, closed_at,
+                    broker_sl_order_id, manual_override, opened_at, entry_order_id, reason, closed_at,
                     exit_price, exit_reason, realized_pnl, charges, mode
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pos.position_id,
@@ -323,6 +325,7 @@ class BotStorage:
                     pos.highest_price,
                     1 if pos.trailing_active else 0,
                     pos.broker_sl_order_id,
+                    1 if pos.manual_override else 0,
                     pos.opened_at.isoformat(),
                     pos.entry_order_id,
                     pos.reason,
@@ -404,6 +407,7 @@ class BotStorage:
             highest_price=float(row["highest_price"]),
             trailing_active=bool(row["trailing_active"]),
             broker_sl_order_id=str(row["broker_sl_order_id"]) if row["broker_sl_order_id"] else None,
+            manual_override=bool(row["manual_override"]) if "manual_override" in row.keys() else False,
             opened_at=datetime.fromisoformat(str(row["opened_at"])),
             entry_order_id=str(row["entry_order_id"]),
             reason=str(row["reason"]),

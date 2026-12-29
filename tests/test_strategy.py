@@ -1396,3 +1396,190 @@ def test_ws_peak_staircase_and_reconciled_broker_sl_notification(tmp_path: Path)
         assert "BROKER_SL_HIT" in exit_alerts[0][1]
     finally:
         bot.close()
+
+
+def test_manual_sl_removal_override_and_manual_exit_fill_pnl(tmp_path: Path) -> None:
+    """
+    Verify:
+    1. If user cancels the broker SL order in Kite, bot enters `manual_override` mode, persists it,
+       does NOT re-place an SL order, and does NOT auto-exit on SL or TP.
+    2. When user exits manually in Kite (and even if cancel_order fails on expired/cancelled SL),
+       reconcile does NOT crash and calculates realized PnL from the actual manual exit fill price.
+    """
+    from zerodha_bot.bot import TradingBot
+    from zerodha_bot.config import BotConfig, RiskConfig
+    from zerodha_bot.execution import estimate_zerodha_option_charges
+    from zerodha_bot.kite_adapter import BrokerClient
+    from zerodha_bot.models import BotMode, OrderRequest, OrderResult, OrderStatus, OrderType, Side
+    from zerodha_bot.notifier import Notifier
+    from zerodha_bot.storage import BotStorage
+
+    class _CaptureNotifier(Notifier):
+        def __init__(self) -> None:
+            self.messages: list[tuple[str, str]] = []
+
+        def send(self, title: str, message: str) -> bool:
+            self.messages.append((title, message))
+            return True
+
+    class _ManualOverrideBroker(BrokerClient):
+        def __init__(self) -> None:
+            self.ltp_val = 40.0
+            self.net_qty = 0
+            self.sl_status = OrderStatus.OPEN
+            self.manual_exit_fill: OrderResult | None = None
+            self.placed_orders: list[OrderRequest] = []
+            self.modified_calls = 0
+
+        def validate_session(self) -> bool:
+            return True
+
+        def get_nearest_futures(self, spec) -> FuturesContract:
+            raise NotImplementedError
+
+        def get_weekly_option_chain(self, spec, strikes_each_side: int = 8) -> OptionChainSnapshot:
+            q = OptionQuote(
+                "BANKNIFTY26DEC62600CE",
+                3002,
+                "NFO",
+                "BANKNIFTY",
+                date(2026, 12, 29),
+                62600.0,
+                OptionType.CE,
+                30,
+                self.ltp_val,
+                self.ltp_val - 0.1,
+                self.ltp_val,
+                500_000,
+                10_000,
+                50_000,
+            )
+            return OptionChainSnapshot(
+                "BANKNIFTY",
+                62600.0,
+                62610.0,
+                date(2026, 12, 29),
+                62600.0,
+                datetime(2026, 12, 29, 15, 10),
+                calls={62600.0: q},
+                puts={},
+            )
+
+        def get_1m_bars(self, instrument_token: int, exchange: str, tradingsymbol: str, lookback_bars: int = 240) -> list[Bar1m]:
+            return _make_bars_from_closes([40.0] * 25, start_dt=datetime(2026, 12, 29, 14, 40))
+
+        def get_quote_ltp(self, exchange: str, tradingsymbol: str) -> float:
+            return self.ltp_val
+
+        def place_order(self, request: OrderRequest) -> OrderResult:
+            self.placed_orders.append(request)
+            if request.order_type in (OrderType.SL, OrderType.SLM):
+                return OrderResult("SL-MAN-1", OrderStatus.OPEN, request.tradingsymbol, request.side, request.order_type, request.quantity, request.trigger_price, datetime.now(), request.tag)
+            if request.side == Side.BUY:
+                self.net_qty = request.quantity
+                return OrderResult("ENT-MAN-1", OrderStatus.COMPLETE, request.tradingsymbol, request.side, request.order_type, request.quantity, 56.0, datetime.now(), request.tag)
+            self.net_qty = 0
+            return OrderResult("EX-MAN-1", OrderStatus.COMPLETE, request.tradingsymbol, request.side, request.order_type, request.quantity, self.ltp_val, datetime.now(), request.tag)
+
+        def modify_order(self, order_id: str, trigger_price: float = 0.0, price: float = 0.0, quantity: int = 0) -> bool:
+            self.modified_calls += 1
+            return True
+
+        def cancel_order(self, order_id: str) -> bool:
+            raise RuntimeError("Order cannot be canceled since this contract expired today at 3:30 PM.")
+
+        def get_order_status(self, order_id: str) -> OrderResult | None:
+            if order_id == "SL-MAN-1":
+                return OrderResult("SL-MAN-1", self.sl_status, "BANKNIFTY26DEC62600CE", Side.SELL, OrderType.SL, 180, 40.0, datetime.now())
+            return None
+
+        def find_order_by_tag(self, tag: str) -> OrderResult | None:
+            return None
+
+        def find_latest_exit_fill(self, tradingsymbol: str, since: datetime | None = None, target_qty: int = 0) -> OrderResult | None:
+            return self.manual_exit_fill
+
+        def get_net_positions(self) -> dict[str, int]:
+            return {"BANKNIFTY26DEC62600CE": self.net_qty} if self.net_qty > 0 else {}
+
+        def get_available_margin(self) -> float:
+            return 100_000.0
+
+    db_path = tmp_path / "manual_override.sqlite"
+    notifier = _CaptureNotifier()
+    broker = _ManualOverrideBroker()
+    bot = TradingBot(
+        BotConfig(
+            mode=BotMode.LIVE,
+            use_simulated_feed=False,
+            underlyings=["BANKNIFTY"],
+            db_path=str(db_path),
+            risk=RiskConfig(),
+            strategy=StrategyConfig(),
+        ),
+        broker=broker,
+        notifier=notifier,
+    )
+    try:
+        # 1. Open position on +40% spike (40 -> 56)
+        bot.run_cycle(override_now=datetime(2026, 12, 29, 15, 10, 0))
+        broker.ltp_val = 56.0
+        bot.run_cycle(override_now=datetime(2026, 12, 29, 15, 10, 30))
+        assert len(bot.open_positions) == 1
+        pos = bot.open_positions[0]
+        assert pos.broker_sl_order_id == "SL-MAN-1"
+        sl_orders_before = sum(1 for o in broker.placed_orders if o.order_type == OrderType.SL)
+        assert sl_orders_before == 1
+
+        # 2. User cancels SL order externally in Kite while still holding the position
+        broker.sl_status = OrderStatus.CANCELLED
+        broker.ltp_val = 30.0  # well below initial 10 EMA SL (40.0) -> must NOT auto-exit or re-place SL!
+        bot.run_cycle(override_now=datetime(2026, 12, 29, 15, 12, 0))
+        assert len(bot.open_positions) == 1
+        assert pos.manual_override is True
+        assert pos.broker_sl_order_id is None
+        assert sum(1 for o in broker.placed_orders if o.order_type == OrderType.SL) == 1
+        assert any(t == "MANUAL OVERRIDE BANKNIFTY" for t, _ in notifier.messages)
+
+        # Even if LTP bounces past +100% TP (110.0), manual override stays hands-off (no TP or SL placed)
+        broker.ltp_val = 110.0
+        bot.run_cycle(override_now=datetime(2026, 12, 29, 15, 13, 0))
+        assert len(bot.open_positions) == 1
+        assert pos.quantity == 180
+        assert sum(1 for o in broker.placed_orders if o.order_type == OrderType.SL) == 1
+        assert broker.modified_calls == 0
+
+        # Verify manual_override persisted cleanly in SQLite
+        store_chk = BotStorage(str(db_path))
+        try:
+            reloaded = store_chk.load_open_positions("live")
+            assert len(reloaded) == 1 and reloaded[0].manual_override is True
+        finally:
+            store_chk.close()
+
+        # 3. User exits manually in Kite at 95.50 (while quote shows 45.00), and stale cancel raises expired error ->
+        #    bot MUST NOT crash and MUST calculate PnL using actual manual fill price 95.50!
+        broker.net_qty = 0
+        broker.ltp_val = 45.0
+        broker.sl_status = OrderStatus.OPEN  # test cancel_order RuntimeError path too
+        broker.manual_exit_fill = OrderResult(
+            "MAN-SELL-1",
+            OrderStatus.COMPLETE,
+            "BANKNIFTY26DEC62600CE",
+            Side.SELL,
+            OrderType.MARKET,
+            180,
+            95.50,
+            datetime(2026, 12, 29, 15, 25, 0),
+        )
+        rep = bot.run_cycle(override_now=datetime(2026, 12, 29, 15, 31, 0))
+        assert rep.orders_closed == 1
+        assert len(bot.open_positions) == 0
+        assert pos.exit_price == 95.50
+        expected_charges = estimate_zerodha_option_charges(56.0, 95.50, 180)
+        assert pos.realized_pnl == round((95.50 - 56.0) * 180 - expected_charges, 2)
+        exit_alerts = [(t, m) for t, m in notifier.messages if t == "EXIT BANKNIFTY"]
+        assert len(exit_alerts) == 1
+        assert "95.50" in exit_alerts[0][1]
+    finally:
+        bot.close()

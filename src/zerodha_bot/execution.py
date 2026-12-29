@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import time as time_mod
 import uuid
@@ -281,21 +282,56 @@ class ExecutionEngine:
                 return existing
             raise
 
+    def _safe_cancel_order(self, order_id: str) -> None:
+        """Cancel a broker order without crashing if already filled, cancelled, or expired."""
+        try:
+            self._broker.cancel_order(order_id)
+        except Exception as exc:
+            logging.getLogger("zerodha_bot.execution").warning(
+                "Ignored cancel_order(%s) failure: %s", order_id, exc
+            )
+
+    def _check_external_sl_removal(self, position: Position) -> bool:
+        """
+        Return True if the resting broker SL order was externally cancelled/rejected by the user/exchange,
+        marking `position.manual_override = True` so the bot will NOT re-place or auto-manage SL/TP.
+        """
+        if not position.broker_sl_order_id:
+            return position.manual_override
+        sl_stat = self._broker.get_order_status(position.broker_sl_order_id)
+        if sl_stat and sl_stat.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED):
+            position.broker_sl_order_id = None
+            position.manual_override = True
+            return True
+        return False
+
     def sync_trailing_sl_with_broker(self, position: Position, prev_sl: float) -> None:
         """Modify resting broker-side SL / SL-M order upward when trailing SL advances."""
         if (
             self._cfg.mode != BotMode.LIVE
+            or position.manual_override
             or not position.broker_sl_order_id
             or position.stop_loss <= prev_sl
         ):
             return
+        if self._check_external_sl_removal(position):
+            return
         trig = round_to_tick(position.stop_loss)
         lim = self._sl_limit_price(trig)
-        self._broker.modify_order(
-            position.broker_sl_order_id,
-            trigger_price=trig,
-            price=lim,
-        )
+        try:
+            self._broker.modify_order(
+                position.broker_sl_order_id,
+                trigger_price=trig,
+                price=lim,
+            )
+        except Exception as exc:
+            if not self._check_external_sl_removal(position):
+                logging.getLogger("zerodha_bot.execution").warning(
+                    "SL modify failed for %s (%s): %s",
+                    position.tradingsymbol,
+                    position.broker_sl_order_id,
+                    exc,
+                )
 
     def partial_close_position(
         self,
@@ -349,27 +385,29 @@ class ExecutionEngine:
 
         if self._cfg.mode == BotMode.PAPER:
             self._paper_cash -= charges
-        elif position.broker_sl_order_id and position.quantity > 0:
-            trig = round_to_tick(position.stop_loss)
-            lim = self._sl_limit_price(trig)
-            try:
-                self._broker.modify_order(
-                    position.broker_sl_order_id,
-                    trigger_price=trig,
-                    price=lim,
-                    quantity=position.quantity,
-                )
-            except Exception:
-                # Fallback: cancel old full-qty SL and place new SL for remaining qty
-                self._broker.cancel_order(position.broker_sl_order_id)
-                sl_req = self._build_broker_sl_request(
-                    tradingsymbol=position.tradingsymbol,
-                    exchange=position.exchange,
-                    quantity=position.quantity,
-                    trigger_price=trig,
-                )
-                new_sl = self._broker.place_order(sl_req)
-                position.broker_sl_order_id = new_sl.order_id
+        elif not position.manual_override and position.broker_sl_order_id and position.quantity > 0:
+            if not self._check_external_sl_removal(position):
+                trig = round_to_tick(position.stop_loss)
+                lim = self._sl_limit_price(trig)
+                try:
+                    self._broker.modify_order(
+                        position.broker_sl_order_id,
+                        trigger_price=trig,
+                        price=lim,
+                        quantity=position.quantity,
+                    )
+                except Exception:
+                    if not self._check_external_sl_removal(position):
+                        # Fallback: cancel old full-qty SL and place new SL for remaining qty
+                        self._safe_cancel_order(position.broker_sl_order_id)
+                        sl_req = self._build_broker_sl_request(
+                            tradingsymbol=position.tradingsymbol,
+                            exchange=position.exchange,
+                            quantity=position.quantity,
+                            trigger_price=trig,
+                        )
+                        new_sl = self._broker.place_order(sl_req)
+                        position.broker_sl_order_id = new_sl.order_id
 
         return order, net_partial
 
@@ -428,7 +466,11 @@ class ExecutionEngine:
                         position, fill_price, "BROKER_SL_HIT", ts
                     )
                     return sl_status
-                self._broker.cancel_order(position.broker_sl_order_id)
+                if sl_status is None or sl_status.status not in (
+                    OrderStatus.CANCELLED,
+                    OrderStatus.REJECTED,
+                ):
+                    self._safe_cancel_order(position.broker_sl_order_id)
 
             req = OrderRequest(
                 tradingsymbol=position.tradingsymbol,
@@ -451,7 +493,7 @@ class ExecutionEngine:
     def reconcile_live_positions(
         self, open_positions: List[Position], now: Optional[datetime] = None
     ) -> List[Position]:
-        """Detect positions closed externally in Kite app or via resting broker SL."""
+        """Detect external broker SL cancellation (manual override), manual exits, or broker SL fills."""
         if self._cfg.mode != BotMode.LIVE or not open_positions:
             return []
         ts = now or datetime.now()
@@ -461,16 +503,30 @@ class ExecutionEngine:
             if not pos.is_open:
                 continue
             broker_qty = net.get(pos.tradingsymbol, 0)
-            if broker_qty <= 0:
-                ltp = pos.current_price
-                if pos.broker_sl_order_id:
-                    sl_stat = self._broker.get_order_status(pos.broker_sl_order_id)
-                    if sl_stat and sl_stat.status == OrderStatus.COMPLETE:
-                        ltp = sl_stat.average_price or ltp
-                        self._finalize_closed_position(pos, ltp, "BROKER_SL_HIT", ts)
-                        reconciled.append(pos)
-                        continue
-                    self._broker.cancel_order(pos.broker_sl_order_id)
-                self._finalize_closed_position(pos, ltp, "MANUAL_OR_BROKER_EXIT", ts)
-                reconciled.append(pos)
+            if broker_qty > 0:
+                if pos.broker_sl_order_id and not pos.manual_override:
+                    self._check_external_sl_removal(pos)
+                continue
+
+            ltp = pos.current_price
+            if pos.broker_sl_order_id:
+                sl_stat = self._broker.get_order_status(pos.broker_sl_order_id)
+                if sl_stat and sl_stat.status == OrderStatus.COMPLETE:
+                    ltp = sl_stat.average_price or ltp
+                    self._finalize_closed_position(pos, ltp, "BROKER_SL_HIT", ts)
+                    reconciled.append(pos)
+                    continue
+                if sl_stat is None or sl_stat.status not in (
+                    OrderStatus.CANCELLED,
+                    OrderStatus.REJECTED,
+                ):
+                    self._safe_cancel_order(pos.broker_sl_order_id)
+
+            manual_fill = self._broker.find_latest_exit_fill(
+                pos.tradingsymbol, since=pos.opened_at, target_qty=pos.quantity
+            )
+            if manual_fill is not None and manual_fill.average_price > 0:
+                ltp = manual_fill.average_price
+            self._finalize_closed_position(pos, ltp, "MANUAL_OR_BROKER_EXIT", ts)
+            reconciled.append(pos)
         return reconciled

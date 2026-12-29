@@ -663,6 +663,7 @@ def test_expiry_filter_and_spot_range_spike_candidates() -> None:
 
     cfg = load_config()
     assert cfg.market_open_time == time(9, 15)
+    assert cfg.expiry_day_no_new_entry_after == time(14, 50)
     assert cfg.underlyings == ["BANKNIFTY", "NIFTY", "SENSEX"]
     assert cfg.poll_interval_seconds == 5
     assert cfg.risk.max_open_positions == 3
@@ -1553,10 +1554,10 @@ def test_manual_sl_removal_override_and_manual_exit_fill_pnl(tmp_path: Path) -> 
         notifier=notifier,
     )
     try:
-        # 1. Open position on +40% spike (40 -> 56)
-        bot.run_cycle(override_now=datetime(2026, 12, 29, 15, 10, 0))
+        # 1. Open position on +40% spike (40 -> 56) before 14:50 expiry-day cutoff
+        bot.run_cycle(override_now=datetime(2026, 12, 29, 14, 20, 0))
         broker.ltp_val = 56.0
-        bot.run_cycle(override_now=datetime(2026, 12, 29, 15, 10, 30))
+        bot.run_cycle(override_now=datetime(2026, 12, 29, 14, 20, 30))
         assert len(bot.open_positions) == 1
         pos = bot.open_positions[0]
         assert pos.broker_sl_order_id == "SL-MAN-1"
@@ -1566,7 +1567,7 @@ def test_manual_sl_removal_override_and_manual_exit_fill_pnl(tmp_path: Path) -> 
         # 2. User cancels SL order externally in Kite while still holding the position
         broker.sl_status = OrderStatus.CANCELLED
         broker.ltp_val = 30.0  # well below initial 10 EMA SL (40.0) -> must NOT auto-exit or re-place SL!
-        bot.run_cycle(override_now=datetime(2026, 12, 29, 15, 12, 0))
+        bot.run_cycle(override_now=datetime(2026, 12, 29, 14, 22, 0))
         assert len(bot.open_positions) == 1
         assert pos.manual_override is True
         assert pos.broker_sl_order_id is None
@@ -1575,7 +1576,7 @@ def test_manual_sl_removal_override_and_manual_exit_fill_pnl(tmp_path: Path) -> 
 
         # Even if LTP bounces past +100% TP (110.0), manual override stays hands-off (no TP or SL placed)
         broker.ltp_val = 110.0
-        bot.run_cycle(override_now=datetime(2026, 12, 29, 15, 13, 0))
+        bot.run_cycle(override_now=datetime(2026, 12, 29, 14, 23, 0))
         assert len(bot.open_positions) == 1
         assert pos.quantity == 180
         assert sum(1 for o in broker.placed_orders if o.order_type == OrderType.SL) == 1
@@ -1613,5 +1614,101 @@ def test_manual_sl_removal_override_and_manual_exit_fill_pnl(tmp_path: Path) -> 
         exit_alerts = [(t, m) for t, m in notifier.messages if t == "EXIT BANKNIFTY"]
         assert len(exit_alerts) == 1
         assert "95.50" in exit_alerts[0][1]
+    finally:
+        bot.close()
+
+
+def test_expiry_day_blocks_new_entries_after_1450_but_allows_expiry_minus_one(tmp_path: Path) -> None:
+    """On an index's expiry day, block new entries after 14:50 while Expiry-1 index still trades until 15:30."""
+    from zerodha_bot.bot import TradingBot
+    from zerodha_bot.config import BotConfig, RiskConfig
+    from zerodha_bot.kite_adapter import BrokerClient
+    from zerodha_bot.models import BotMode, OrderRequest, OrderResult, OrderStatus, OrderType, Side
+
+    class _CutoffBroker(BrokerClient):
+        def __init__(self) -> None:
+            self.ltp_by_sym = {"BANKNIFTY": 60.0, "NIFTY": 60.0}
+            self.exp_by_sym = {
+                "BANKNIFTY": date(2026, 12, 29),  # Expiry TODAY -> blocked after 14:50
+                "NIFTY": date(2026, 12, 30),      # Expiry - 1 -> allowed until 15:30
+            }
+
+        def validate_session(self) -> bool:
+            return True
+
+        def get_nearest_futures(self, spec) -> FuturesContract:
+            raise NotImplementedError
+
+        def get_weekly_option_chain(self, spec, strikes_each_side: int = 8) -> OptionChainSnapshot:
+            sym = spec.symbol
+            spot = 62600.0 if sym == "BANKNIFTY" else 24350.0
+            tok = 3010 if sym == "BANKNIFTY" else 1010
+            ltp = self.ltp_by_sym[sym]
+            q = OptionQuote(
+                f"{sym}DEC{int(spot)}CE",
+                tok,
+                "NFO",
+                sym,
+                self.exp_by_sym[sym],
+                spot,
+                OptionType.CE,
+                spec.lot_size,
+                ltp,
+                ltp - 0.1,
+                ltp,
+                500_000,
+                10_000,
+                50_000,
+            )
+            return OptionChainSnapshot(sym, spot, spot, self.exp_by_sym[sym], spot, datetime(2026, 12, 29, 14, 51), calls={spot: q}, puts={})
+
+        def get_1m_bars(self, instrument_token: int, exchange: str, tradingsymbol: str, lookback_bars: int = 240) -> list[Bar1m]:
+            return _make_bars_from_closes([60.0] * 25, start_dt=datetime(2026, 12, 29, 14, 20))
+
+        def get_quote_ltp(self, exchange: str, tradingsymbol: str) -> float:
+            return 78.0
+
+        def place_order(self, request: OrderRequest) -> OrderResult:
+            if request.order_type in (OrderType.SL, OrderType.SLM):
+                return OrderResult("SL-C", OrderStatus.OPEN, request.tradingsymbol, request.side, request.order_type, request.quantity, request.trigger_price, datetime.now(), request.tag)
+            return OrderResult("ENT-C", OrderStatus.COMPLETE, request.tradingsymbol, request.side, request.order_type, request.quantity, 78.0, datetime.now(), request.tag)
+
+        def modify_order(self, order_id: str, trigger_price: float = 0.0, price: float = 0.0, quantity: int = 0) -> bool:
+            return True
+
+        def cancel_order(self, order_id: str) -> bool:
+            return True
+
+        def get_order_status(self, order_id: str) -> OrderResult | None:
+            return None
+
+        def find_order_by_tag(self, tag: str) -> OrderResult | None:
+            return None
+
+        def get_net_positions(self) -> dict[str, int]:
+            return {"NIFTYDEC24350CE": 260}
+
+        def get_available_margin(self) -> float:
+            return 100_000.0
+
+    br = _CutoffBroker()
+    bot = TradingBot(
+        BotConfig(
+            mode=BotMode.LIVE,
+            use_simulated_feed=False,
+            underlyings=["BANKNIFTY", "NIFTY"],
+            db_path=str(tmp_path / "exp_cutoff.sqlite"),
+            risk=RiskConfig(),
+            strategy=StrategyConfig(),
+        ),
+        broker=br,
+    )
+    try:
+        bot.run_cycle(override_now=datetime(2026, 12, 29, 14, 50, 0))
+        br.ltp_by_sym = {"BANKNIFTY": 78.0, "NIFTY": 78.0}
+        rep = bot.run_cycle(override_now=datetime(2026, 12, 29, 14, 50, 30))
+        # BANKNIFTY is expiring today (14:50:30 > 14:50) -> skipped; NIFTY expires tomorrow -> enters!
+        assert rep.orders_opened == 1
+        assert [p.underlying for p in bot.open_positions] == ["NIFTY"]
     finally:
         bot.close()

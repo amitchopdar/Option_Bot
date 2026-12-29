@@ -350,6 +350,8 @@ class TradingBot:
         for trigger, fill_hint, eff_opt_vol, eff_fut_vol in hits:
             if trigger.underlying in handled_underlyings:
                 continue
+            if not self._can_take_new_entries(now, expiry=trigger.contract.expiry):
+                continue
             if any(p.underlying == trigger.underlying for p in self.open_positions):
                 with self._trigger_lock:
                     self._armed_triggers.pop(trigger.underlying, None)
@@ -481,13 +483,16 @@ class TradingBot:
         cur_t = now.time()
         return self._cfg.market_open_time <= cur_t <= self._cfg.square_off_time
 
-    def _can_take_new_entries(self, now: datetime) -> bool:
+    def _can_take_new_entries(self, now: datetime, expiry: Optional[date] = None) -> bool:
         if self._paused:
             return False
         if not self._cfg.respect_market_hours:
             return True
         cur_t = now.time()
-        return self._cfg.market_open_time <= cur_t <= self._cfg.no_new_entry_after
+        cutoff = self._cfg.no_new_entry_after
+        if expiry is not None and expiry == now.date():
+            cutoff = min(cutoff, self._cfg.expiry_day_no_new_entry_after)
+        return self._cfg.market_open_time <= cur_t <= cutoff
 
     def _maybe_send_morning_login_prompt(self, now: datetime) -> None:
         if (
@@ -873,11 +878,23 @@ class TradingBot:
 
                 self._open_positions = [p for p in self._open_positions if p.is_open]
 
-                if not self._can_take_new_entries(now) or any(
+                if not self._can_take_new_entries(now, expiry=snapshot.expiry) or any(
                     p.underlying == symbol for p in self.open_positions
                 ):
                     with self._trigger_lock:
                         self._armed_triggers.pop(symbol, None)
+                    if (
+                        snapshot.expiry == now.date()
+                        and now.time() > self._cfg.expiry_day_no_new_entry_after
+                        and not any(p.underlying == symbol for p in self.open_positions)
+                        and now.second < self._cfg.poll_interval_seconds
+                    ):
+                        self._log.info(
+                            "[%s] Skipping new entry (Expiry day %s: no new entries after %s)",
+                            symbol,
+                            snapshot.expiry.isoformat(),
+                            self._cfg.expiry_day_no_new_entry_after.strftime("%H:%M"),
+                        )
                     continue
 
                 if (

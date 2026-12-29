@@ -95,18 +95,20 @@ class OptionBuyingStrategy:
     ) -> Tuple[Optional[float], str]:
         """
         Return the lowest sampled price in the trailing `spike_window_seconds` (60s) window
-        from live rolling samples, falling back cleanly to closed 1m bars on startup/tests.
+        from today's live rolling samples, falling back only to today's closed 1m bars.
         """
         buf = self._rolling_prices.get(instrument_token)
         if buf:
             window_start = now - timedelta(seconds=self._cfg.spike_window_seconds)
-            window_prices = [px for ts, px in buf if window_start <= ts < now]
+            window_prices = [
+                px for ts, px in buf if ts.date() == now.date() and window_start <= ts < now
+            ]
             if window_prices:
                 return min(window_prices), "rolling_low_60s"
 
-        if using_live and len(option_bars_1m) >= 1:
+        if using_live and len(option_bars_1m) >= 1 and option_bars_1m[-1].timestamp.date() == now.date():
             return float(option_bars_1m[-1].close), "prev_1m_bar"
-        if not using_live and len(option_bars_1m) >= 2:
+        if not using_live and len(option_bars_1m) >= 2 and option_bars_1m[-2].timestamp.date() == now.date():
             return float(option_bars_1m[-2].close), "prev_1m_bar"
         return None, "no_1m_base"
 

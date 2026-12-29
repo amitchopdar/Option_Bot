@@ -835,6 +835,35 @@ def test_rolling_1m_spike_tiers_and_entry_above_ema10() -> None:
     assert sig_stale_excl is None
     assert "-7.7%" in strat.last_diagnostic
 
+    # Overnight gap guard at 09:15:00: yesterday's 15:29 bar (40.0) must NOT trigger a 09:15:00 gap-up (60.0),
+    # whereas an actual intraday move from today's 09:15:00 start (40.0 -> 56.0 at 09:15:05) triggers inside 09:15!
+    yest_bars = _make_bars_from_closes([40.0] * 15, start_dt=datetime(2026, 12, 29, 15, 15))
+    open_ts = datetime(2026, 12, 30, 9, 15, 0)
+    q_gap = _quote(401, 24400.0, OptionType.CE, 60.0)
+    strat.record_option_price(401, open_ts, 60.0)
+    assert (
+        strat.evaluate_momentum_spike(
+            spec, snap, [q_gap], {401: yest_bars}, now=open_ts, live_ltp_by_token={401: 60.0}
+        )
+        is None
+    )
+    assert "Waiting1mBase" in strat.last_diagnostic
+
+    strat.record_option_price(402, open_ts, 40.0)
+    five_sec = open_ts + timedelta(seconds=5)
+    strat.record_option_price(402, five_sec, 56.0)
+    sig_915 = strat.evaluate_momentum_spike(
+        spec,
+        snap,
+        [_quote(402, 24400.0, OptionType.CE, 56.0)],
+        {402: yest_bars},
+        now=five_sec,
+        live_ltp_by_token={402: 56.0},
+    )
+    assert sig_915 is not None
+    assert sig_915.metadata["base_price_1m"] == 40.0
+    assert sig_915.metadata["base_source"] == "rolling_low_60s"
+
 
 def test_inr_profit_staircase_20ema_and_70pct_partial_tp() -> None:
     from zerodha_bot.execution import estimate_zerodha_option_charges

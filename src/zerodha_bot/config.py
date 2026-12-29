@@ -205,7 +205,7 @@ class BotConfig:
     poll_interval_seconds: int = 5
     market_open_time: time = time(9, 15)
     no_new_entry_after: time = time(15, 30)
-    expiry_day_no_new_entry_after: time = time(14, 50)
+    expiry_day_no_new_entry_after: time = time(14, 30)
     square_off_time: time = time(15, 39)
     eod_report_time: time = time(15, 41)
     respect_market_hours: bool = True
@@ -474,7 +474,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         market_open_time=_parse_time(get_str("MARKET_OPEN_TIME", "09:15"), time(9, 15)),
         no_new_entry_after=_parse_time(get_str("NO_NEW_ENTRY_AFTER", "15:30"), time(15, 30)),
         expiry_day_no_new_entry_after=_parse_time(
-            get_str("EXPIRY_DAY_NO_NEW_ENTRY_AFTER", "14:50"), time(14, 50)
+            get_str("EXPIRY_DAY_NO_NEW_ENTRY_AFTER", "14:30"), time(14, 30)
         ),
         square_off_time=_parse_time(get_str("SQUARE_OFF_TIME", "15:39"), time(15, 39)),
         eod_report_time=_parse_time(get_str("EOD_REPORT_TIME", "15:41"), time(15, 41)),

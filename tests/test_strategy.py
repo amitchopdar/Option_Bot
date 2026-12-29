@@ -664,7 +664,7 @@ def test_expiry_filter_and_spot_range_spike_candidates() -> None:
 
     cfg = load_config()
     assert cfg.market_open_time == time(9, 15)
-    assert cfg.expiry_day_no_new_entry_after == time(14, 50)
+    assert cfg.expiry_day_no_new_entry_after == time(14, 30)
     assert cfg.underlyings == ["BANKNIFTY", "NIFTY", "SENSEX"]
     assert cfg.poll_interval_seconds == 5
     assert cfg.risk.max_open_positions == 3
@@ -1636,7 +1636,7 @@ def test_manual_sl_removal_override_and_manual_exit_fill_pnl(tmp_path: Path) -> 
 
 
 def test_expiry_day_blocks_new_entries_after_1450_but_allows_expiry_minus_one(tmp_path: Path) -> None:
-    """On an index's expiry day, block new entries after 14:50 while Expiry-1 index still trades until 15:30."""
+    """On an index's expiry day, block new entries after 14:30 while Expiry-1 index still trades until 15:30."""
     from zerodha_bot.bot import TradingBot
     from zerodha_bot.config import BotConfig, RiskConfig
     from zerodha_bot.kite_adapter import BrokerClient
@@ -1646,7 +1646,7 @@ def test_expiry_day_blocks_new_entries_after_1450_but_allows_expiry_minus_one(tm
         def __init__(self) -> None:
             self.ltp_by_sym = {"BANKNIFTY": 60.0, "NIFTY": 60.0}
             self.exp_by_sym = {
-                "BANKNIFTY": date(2026, 12, 29),  # Expiry TODAY -> blocked after 14:50
+                "BANKNIFTY": date(2026, 12, 29),  # Expiry TODAY -> blocked after 14:30
                 "NIFTY": date(2026, 12, 30),      # Expiry - 1 -> allowed until 15:30
             }
 
@@ -1721,10 +1721,10 @@ def test_expiry_day_blocks_new_entries_after_1450_but_allows_expiry_minus_one(tm
         broker=br,
     )
     try:
-        bot.run_cycle(override_now=datetime(2026, 12, 29, 14, 50, 0))
+        bot.run_cycle(override_now=datetime(2026, 12, 29, 14, 30, 0))
         br.ltp_by_sym = {"BANKNIFTY": 78.0, "NIFTY": 78.0}
-        rep = bot.run_cycle(override_now=datetime(2026, 12, 29, 14, 50, 30))
-        # BANKNIFTY is expiring today (14:50:30 > 14:50) -> skipped; NIFTY expires tomorrow -> enters!
+        rep = bot.run_cycle(override_now=datetime(2026, 12, 29, 14, 30, 30))
+        # BANKNIFTY is expiring today (14:30:30 > 14:30) -> skipped; NIFTY expires tomorrow -> enters!
         assert rep.orders_opened == 1
         assert [p.underlying for p in bot.open_positions] == ["NIFTY"]
     finally:

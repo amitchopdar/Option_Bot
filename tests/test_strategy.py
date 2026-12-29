@@ -1564,13 +1564,19 @@ def test_manual_sl_removal_override_and_manual_exit_fill_pnl(tmp_path: Path) -> 
 
         # 2. User cancels SL order externally in Kite while still holding the position
         broker.sl_status = OrderStatus.CANCELLED
-        broker.ltp_val = 30.0  # well below initial 10 EMA SL (40.0) -> must NOT auto-exit or re-place SL!
-        bot.run_cycle(override_now=datetime(2026, 12, 29, 14, 22, 0))
+        broker.ltp_val = 15.0  # -7,380 unrealized (> -5,000 kill switch) AND < SL (40.0) -> must NOT kill-switch, auto-exit, or re-place SL!
+        rep_ov = bot.run_cycle(override_now=datetime(2026, 12, 29, 14, 22, 0))
         assert len(bot.open_positions) == 1
         assert pos.manual_override is True
         assert pos.broker_sl_order_id is None
+        assert rep_ov.kill_switch_active is False
+        assert rep_ov.daily_pnl == 0.0
         assert sum(1 for o in broker.placed_orders if o.order_type == OrderType.SL) == 1
         assert any(t == "MANUAL OVERRIDE BANKNIFTY" for t, _ in notifier.messages)
+        status_open = bot._format_status()
+        assert "[MANUAL OVERRIDE]" in status_open
+        assert "Bot Daily PnL (Kill-Switch): INR 0.00" in status_open
+        assert "Manual Override PnL (Separate, Excl. from Bot/Kill-Switch):" in status_open
 
         # Even if LTP bounces past +100% TP (110.0), manual override stays hands-off (no TP or SL placed)
         broker.ltp_val = 110.0
@@ -1589,7 +1595,7 @@ def test_manual_sl_removal_override_and_manual_exit_fill_pnl(tmp_path: Path) -> 
             store_chk.close()
 
         # 3. User exits manually in Kite at 95.50 (while quote shows 45.00), and stale cancel raises expired error ->
-        #    bot MUST NOT crash and MUST calculate PnL using actual manual fill price 95.50!
+        #    bot MUST NOT crash, MUST calculate PnL at 95.50, and MUST track it separately from Bot PnL & Kill-Switch!
         broker.net_qty = 0
         broker.ltp_val = 45.0
         broker.sl_status = OrderStatus.OPEN  # test cancel_order RuntimeError path too
@@ -1609,9 +1615,22 @@ def test_manual_sl_removal_override_and_manual_exit_fill_pnl(tmp_path: Path) -> 
         assert pos.exit_price == 95.50
         expected_charges = estimate_zerodha_option_charges(56.0, 95.50, 180)
         assert pos.realized_pnl == round((95.50 - 56.0) * 180 - expected_charges, 2)
+        assert rep.daily_pnl == 0.0  # excluded from Bot PnL & Kill-Switch!
+        daily = bot._storage.get_daily_summary(date(2026, 12, 29), "live")
+        assert daily["realized_pnl"] == 0.0
+        assert daily["manual_trades_closed"] == 1
+        assert daily["manual_realized_pnl"] == pos.realized_pnl
+
         exit_alerts = [(t, m) for t, m in notifier.messages if t == "EXIT BANKNIFTY"]
         assert len(exit_alerts) == 1
         assert "95.50" in exit_alerts[0][1]
+        assert "excluded from Bot PnL" in exit_alerts[0][1]
+
+        bot.run_cycle(override_now=datetime(2026, 12, 29, 15, 41, 0))
+        eod_alerts = [(t, m) for t, m in notifier.messages if t == "EOD SUMMARY 2026-12-29"]
+        assert len(eod_alerts) == 1
+        assert "Bot Realized PnL: INR 0.00" in eod_alerts[0][1]
+        assert f"INR {pos.realized_pnl:.2f}" in eod_alerts[0][1]
     finally:
         bot.close()
 

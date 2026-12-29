@@ -146,15 +146,31 @@ class TradingBot:
         daily = self._storage.get_daily_summary(datetime.now(IST).date(), self._cfg.mode.value)
         open_lines = [
             f"- {p.tradingsymbol} qty={p.quantity} entry={p.entry_price:.2f} ltp={p.current_price:.2f} sl={p.stop_loss:.2f}"
+            + (" [MANUAL OVERRIDE]" if p.manual_override else "")
             for p in self.open_positions
         ]
         pos_block = "\n".join(open_lines) if open_lines else "None"
         state = "PAUSED" if self._paused else "ACTIVE"
+        manual_unrealized = sum(
+            p.unrealized_pnl for p in self.open_positions if p.manual_override
+        )
+        manual_block = ""
+        if (
+            daily["manual_trades_closed"] > 0
+            or daily["manual_open_positions"] > 0
+            or daily["manual_realized_pnl"] != 0.0
+        ):
+            manual_total = daily["manual_realized_pnl"] + manual_unrealized
+            manual_block = (
+                f"\nManual Override PnL (Separate, Excl. from Bot/Kill-Switch): INR {manual_total:.2f} "
+                f"(Realized: INR {daily['manual_realized_pnl']:.2f} | Closed: {daily['manual_trades_closed']})"
+            )
         return (
             f"State: {state} | Mode: {self._cfg.mode.value} ({self._cfg.product.value})\n"
-            f"Trades Today: {daily['trades_opened']} opened / {daily['trades_closed']} closed\n"
-            f"Realized PnL: INR {daily['realized_pnl']:.2f} (Charges: INR {daily['total_charges']:.2f})\n"
-            f"Total Daily PnL: INR {self._risk.total_daily_pnl(self._open_positions):.2f}\n"
+            f"Bot Trades Today: {daily['trades_opened']} opened / {daily['trades_closed']} closed\n"
+            f"Bot Realized PnL: INR {daily['realized_pnl']:.2f} (Charges: INR {daily['total_charges']:.2f})\n"
+            f"Bot Daily PnL (Kill-Switch): INR {self._risk.total_daily_pnl(self._open_positions):.2f}"
+            f"{manual_block}\n"
             f"Open Positions:\n{pos_block}"
         )
 
@@ -207,23 +223,32 @@ class TradingBot:
                 self._ws_pos_watch.pop(tok, None)
 
     def _record_closed_position_event(self, pos: Position, exit_price_hint: float, now: datetime) -> None:
-        """Persist closure, update risk ledger, log EXIT, and send Telegram notification."""
+        """Persist closure, update risk ledger (for non-override bot trades), log EXIT, and notify."""
         self._unwatch_position_token(pos.position_id)
         self._storage.upsert_position(pos, self._cfg.mode.value)
-        self._risk.record_exit(pos.realized_pnl, pos.exit_reason, now)
+        if not pos.manual_override:
+            self._risk.record_exit(pos.realized_pnl, pos.exit_reason, now)
         exit_px = pos.exit_price or exit_price_hint
+        override_tag = " [MANUAL OVERRIDE]" if pos.manual_override else ""
         self._log.info(
-            "EXIT [%s] %s @ %.2f (%s) | Net PnL=INR %.2f",
+            "EXIT%s [%s] %s @ %.2f (%s) | Net PnL=INR %.2f",
+            override_tag,
             pos.underlying,
             pos.tradingsymbol,
             exit_px,
             pos.exit_reason,
             pos.realized_pnl,
         )
+        override_note = (
+            "\n(Manual Override — excluded from Bot PnL & Kill-Switch)"
+            if pos.manual_override
+            else ""
+        )
         self._notifier.send(
             f"EXIT {pos.underlying}",
             f"{pos.tradingsymbol} @ {exit_px:.2f} ({pos.exit_reason})\n"
-            f"Net PnL: INR {pos.realized_pnl:.2f} | Charges: INR {pos.charges:.2f}",
+            f"Net PnL: INR {pos.realized_pnl:.2f} | Charges: INR {pos.charges:.2f}"
+            f"{override_note}",
         )
 
     def _on_ws_tick(self, tick: Any) -> None:
@@ -536,13 +561,21 @@ class TradingBot:
         ):
             return
         daily = self._storage.get_daily_summary(now.date(), self._cfg.mode.value)
+        manual_line = ""
+        if daily["manual_trades_closed"] > 0 or daily["manual_realized_pnl"] != 0.0:
+            manual_line = (
+                f"\nManual Override PnL (Separate, Excl. from Bot/Kill-Switch): "
+                f"INR {daily['manual_realized_pnl']:.2f} "
+                f"({daily['manual_trades_closed']} closed | Charges: INR {daily['manual_charges']:.2f})"
+            )
         self._notifier.send(
             f"EOD SUMMARY {now.date().isoformat()}",
             f"Mode: {self._cfg.mode.value} ({self._cfg.product.value})\n"
             f"All Positions Closed: Confirmed (0 open)\n"
-            f"Trades: {daily['trades_opened']} opened / {daily['trades_closed']} closed\n"
-            f"Realized PnL: INR {daily['realized_pnl']:.2f}\n"
-            f"Total Charges: INR {daily['total_charges']:.2f}",
+            f"Bot Trades: {daily['trades_opened']} opened / {daily['trades_closed']} closed\n"
+            f"Bot Realized PnL: INR {daily['realized_pnl']:.2f}\n"
+            f"Bot Charges: INR {daily['total_charges']:.2f}"
+            f"{manual_line}",
         )
         self._eod_summary_sent_date = now.date()
 
@@ -796,7 +829,7 @@ class TradingBot:
                     exit_reason: Optional[str] = None
                     if self._should_square_off(now):
                         exit_reason = "EOD_SQUARE_OFF"
-                    elif self._risk.is_kill_switch_triggered(self._open_positions):
+                    elif not pos.manual_override and self._risk.is_kill_switch_triggered(self._open_positions):
                         exit_reason = "DAILY_KILL_SWITCH"
                     elif pos.manual_override:
                         pos.current_price = ltp

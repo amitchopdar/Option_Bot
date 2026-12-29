@@ -348,7 +348,7 @@ class BotStorage:
     def get_daily_summary(self, target_date: date, mode: str) -> Dict[str, Any]:
         prefix = target_date.isoformat()
         opened_row = self._conn.execute(
-            "SELECT COUNT(*) AS cnt FROM positions WHERE opened_at LIKE ? AND mode = ?",
+            "SELECT COUNT(*) AS cnt FROM positions WHERE opened_at LIKE ? AND mode = ? AND manual_override = 0",
             (f"{prefix}%", mode),
         ).fetchone()
         closed_row = self._conn.execute(
@@ -356,7 +356,7 @@ class BotStorage:
             SELECT COUNT(*) AS cnt, COALESCE(SUM(realized_pnl), 0.0) AS pnl,
                    COALESCE(SUM(charges), 0.0) AS charges
             FROM positions
-            WHERE closed_at LIKE ? AND mode = ?
+            WHERE closed_at LIKE ? AND mode = ? AND manual_override = 0
             """,
             (f"{prefix}%", mode),
         ).fetchone()
@@ -364,7 +364,24 @@ class BotStorage:
             """
             SELECT COUNT(*) AS cnt, COALESCE(SUM(partial_realized_pnl), 0.0) AS partial_pnl,
                    COALESCE(SUM(charges), 0.0) AS open_charges
-            FROM positions WHERE closed_at IS NULL AND mode = ?
+            FROM positions WHERE closed_at IS NULL AND mode = ? AND manual_override = 0
+            """,
+            (mode,),
+        ).fetchone()
+        manual_closed_row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS cnt, COALESCE(SUM(realized_pnl), 0.0) AS pnl,
+                   COALESCE(SUM(charges), 0.0) AS charges
+            FROM positions
+            WHERE closed_at LIKE ? AND mode = ? AND manual_override = 1
+            """,
+            (f"{prefix}%", mode),
+        ).fetchone()
+        manual_open_row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS cnt, COALESCE(SUM(partial_realized_pnl), 0.0) AS partial_pnl,
+                   COALESCE(SUM(charges), 0.0) AS open_charges
+            FROM positions WHERE closed_at IS NULL AND mode = ? AND manual_override = 1
             """,
             (mode,),
         ).fetchone()
@@ -376,6 +393,14 @@ class BotStorage:
             "open_positions": int(open_partial["cnt"]),
             "realized_pnl": round(float(closed_row["pnl"]) + float(open_partial["partial_pnl"]), 2),
             "total_charges": round(float(closed_row["charges"]) + float(open_partial["open_charges"]), 2),
+            "manual_trades_closed": int(manual_closed_row["cnt"]),
+            "manual_open_positions": int(manual_open_row["cnt"]),
+            "manual_realized_pnl": round(
+                float(manual_closed_row["pnl"]) + float(manual_open_row["partial_pnl"]), 2
+            ),
+            "manual_charges": round(
+                float(manual_closed_row["charges"]) + float(manual_open_row["open_charges"]), 2
+            ),
         }
 
     def list_recent_positions(self, limit: int = 20) -> List[Dict[str, Any]]:

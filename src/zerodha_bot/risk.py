@@ -65,7 +65,9 @@ class RiskManager:
             self._last_sl_time = now
 
     def total_daily_pnl(self, open_positions: List[Position]) -> float:
-        unrealized = sum(p.unrealized_pnl for p in open_positions if p.is_open)
+        unrealized = sum(
+            p.unrealized_pnl for p in open_positions if p.is_open and not p.manual_override
+        )
         return self._realized_pnl_today + unrealized
 
     def is_kill_switch_triggered(self, open_positions: List[Position]) -> bool:

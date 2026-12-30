@@ -8,13 +8,14 @@ import math
 import threading
 import time as time_mod
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from .config import BotConfig, UnderlyingSpec
 from .execution import ExecutionEngine
+from .indicators import ema_series
 from .kite_adapter import BrokerClient, KiteConnectClient, SimulatedMarketFeed
 from .models import ArmedTrigger, Bar1m, BotMode, OptionChainSnapshot, OptionType, OrderResult, OrderStatus, Position, TradeSignal
 from .notifier import Notifier, NullNotifier, TelegramNotifier
@@ -91,6 +92,11 @@ class TradingBot:
         self._trigger_wake_event = threading.Event()
         self._armed_triggers: Dict[str, List[ArmedTrigger]] = {}
         self._pending_trigger_hits: List[Tuple[ArmedTrigger, float, int, int]] = []
+        self._ws_spike_watch: Dict[int, Dict[str, Any]] = {}
+        self._pending_spike_signals: List[
+            Tuple[TradeSignal, UnderlyingSpec, date, Tuple[int, float, float]]
+        ] = []
+        self._ws_spike_skip_until: Dict[str, datetime] = {}
         self._ws_pos_lock = threading.Lock()
         self._pos_id_to_token: Dict[str, int] = {}
         self._ws_pos_watch: Dict[int, Dict[str, float]] = {}
@@ -314,7 +320,56 @@ class TradingBot:
         if self._paused or self._broker is None:
             return
 
+        raw_ts = getattr(tick, "timestamp", None)
+        if isinstance(raw_ts, datetime):
+            tick_now = (
+                to_ist(raw_ts).replace(tzinfo=None)
+                if raw_ts.tzinfo is not None
+                else raw_ts
+            )
+        else:
+            tick_now = self._now_ist()
+        ask = float(getattr(tick, "ask", 0.0) or 0.0)
+
         with self._trigger_lock:
+            if self._cfg.strategy.entry_mode.upper() == "MOMENTUM_SPIKE":
+                watch = self._ws_spike_watch.get(tok)
+                if watch is None:
+                    return
+                self._strategy.record_option_price(tok, tick_now, ltp)
+                sym = str(watch["symbol"])
+                skip_until = self._ws_spike_skip_until.get(sym)
+                if skip_until is not None and tick_now < skip_until:
+                    return
+                if not self._can_take_new_entries(tick_now, expiry=watch["expiry"]) or self._should_square_off(tick_now):
+                    return
+                sig = self._strategy.check_live_spike_tick(
+                    watch["spec"],
+                    watch["contract"],
+                    ltp,
+                    float(watch["ema10"]),
+                    now=tick_now,
+                    ask=ask,
+                    spot_price=float(watch["spot"]),
+                )
+                if sig is not None:
+                    est_margin = sig.entry_price * (
+                        watch["contract"].lot_size or watch["spec"].lot_size
+                    )
+                    excess = float(sig.metadata.get("move_pct", 0.0)) - float(
+                        sig.metadata.get("required_pct", 0.0)
+                    )
+                    self._pending_spike_signals.append(
+                        (
+                            sig,
+                            watch["spec"],
+                            watch["expiry"],
+                            (INDEX_ENTRY_PRIORITY.get(sym, 99), est_margin, -excess),
+                        )
+                    )
+                    self._trigger_wake_event.set()
+                return
+
             matched: Optional[ArmedTrigger] = None
             for triggers in self._armed_triggers.values():
                 for trig in triggers:
@@ -397,23 +452,89 @@ class TradingBot:
         deployed = pos.entry_price * pos.quantity
         return max(0.0, avail_margin - deployed)
 
+    def _clear_ws_spike_watch(self, symbol: str) -> None:
+        with self._trigger_lock:
+            stale = [
+                tok for tok, info in self._ws_spike_watch.items() if info.get("symbol") == symbol
+            ]
+            for tok in stale:
+                self._ws_spike_watch.pop(tok, None)
+
+    def _update_ws_spike_watch(
+        self,
+        symbol: str,
+        spec: UnderlyingSpec,
+        snapshot: OptionChainSnapshot,
+        candidates: Sequence[Any],
+        option_bars_by_token: Dict[int, Sequence[Bar1m]],
+    ) -> None:
+        tokens_to_sub = [c.instrument_token for c in candidates if c.instrument_token > 0]
+        if tokens_to_sub and self._broker is not None:
+            self._broker.ensure_ws_subscribed(tokens_to_sub)
+        with self._trigger_lock:
+            stale = [
+                tok for tok, info in self._ws_spike_watch.items() if info.get("symbol") == symbol
+            ]
+            for tok in stale:
+                self._ws_spike_watch.pop(tok, None)
+            for cand in candidates:
+                obars = option_bars_by_token.get(cand.instrument_token, ())
+                if len(obars) < 10:
+                    continue
+                ema10 = ema_series([b.close for b in obars], 10)[-1]
+                self._ws_spike_watch[cand.instrument_token] = {
+                    "symbol": symbol,
+                    "spec": spec,
+                    "contract": cand,
+                    "ema10": float(ema10),
+                    "expiry": snapshot.expiry,
+                    "spot": float(snapshot.spot_price),
+                }
+
     def _process_pending_ws_triggers(self, override_now: Optional[datetime] = None) -> int:
-        """Process armed WebSocket trigger hits on the main thread with ATM priority."""
+        """Process armed WebSocket trigger hits and instant spike ticks on the main thread."""
         with self._trigger_lock:
             hits = list(self._pending_trigger_hits)
             self._pending_trigger_hits.clear()
+            spike_hits = list(self._pending_spike_signals)
+            self._pending_spike_signals.clear()
             self._trigger_wake_event.clear()
 
-        if not hits:
+        if not hits and not spike_hits:
             return 0
 
         now = self._now_ist(override_now)
         if not self._can_take_new_entries(now) or self._should_square_off(now):
             return 0
 
-        # Strict ATM priority (priority=0 before priority=1)
-        hits.sort(key=lambda item: item[0].priority)
         opened = 0
+        if spike_hits:
+            spike_hits.sort(key=lambda item: item[3])
+            cycle_margin_floor: Optional[float] = None
+            handled_spike_syms: set[str] = set()
+            for sig, spec, expiry, _ in spike_hits:
+                sym = sig.underlying
+                if sym in handled_spike_syms:
+                    continue
+                if not self._can_take_new_entries(now, expiry=expiry):
+                    continue
+                if any(p.underlying == sym for p in self.open_positions):
+                    self._clear_ws_spike_watch(sym)
+                    continue
+                rem_margin = self._execute_signal_entry(
+                    sig, spec, now, margin_cap=cycle_margin_floor
+                )
+                handled_spike_syms.add(sym)
+                if rem_margin is not None:
+                    opened += 1
+                    cycle_margin_floor = rem_margin
+                    self._clear_ws_spike_watch(sym)
+                else:
+                    with self._trigger_lock:
+                        self._ws_spike_skip_until[sym] = now + timedelta(seconds=5)
+
+        # Strict ATM priority (priority=0 before priority=1) for STAGE2_MA triggers
+        hits.sort(key=lambda item: item[0].priority)
         handled_underlyings: set[str] = set()
         for trigger, fill_hint, eff_opt_vol, eff_fut_vol in hits:
             if trigger.underlying in handled_underlyings:
@@ -1012,6 +1133,7 @@ class TradingBot:
                 ):
                     with self._trigger_lock:
                         self._armed_triggers.pop(symbol, None)
+                    self._clear_ws_spike_watch(symbol)
                     if (
                         snapshot.expiry == now.date()
                         and now.time() > self._cfg.expiry_day_no_new_entry_after
@@ -1032,6 +1154,7 @@ class TradingBot:
                 ):
                     with self._trigger_lock:
                         self._armed_triggers.pop(symbol, None)
+                    self._clear_ws_spike_watch(symbol)
                     if now.second < self._cfg.poll_interval_seconds:
                         self._log.info(
                             "[%s] Skipping entry scan (Exp=%s; trading Expiry & Expiry-1 only)",
@@ -1067,6 +1190,9 @@ class TradingBot:
                             live_ltp_by_token[cand.instrument_token] = live_px
                         self._strategy.record_option_price(cand.instrument_token, now, live_px)
 
+                    self._update_ws_spike_watch(
+                        symbol, spec, snapshot, candidates, option_bars_by_token
+                    )
                     signal = self._strategy.evaluate_momentum_spike(
                         spec,
                         snapshot,
@@ -1167,6 +1293,7 @@ class TradingBot:
                 if rem_margin is not None:
                     orders_opened += 1
                     cycle_margin_floor = rem_margin
+                    self._clear_ws_spike_watch(symbol)
 
             except Exception as exc:
                 self._log.exception("Cycle error for %s: %s", symbol, exc)

@@ -101,7 +101,7 @@ class StrategyConfig:
     spot_strike_range_by_underlying: Dict[str, float] = field(
         default_factory=lambda: {"NIFTY": 200.0, "SENSEX": 1200.0, "BANKNIFTY": 1100.0}
     )
-    spike_window_seconds: int = 60
+    spike_window_seconds: int = 75
     spike_base_min_price: float = 20.0
     spike_base_max_price: float = 80.0
     spike_tier1_max_price: float = 30.0
@@ -362,7 +362,7 @@ def load_config(env_path: Optional[Path] = None, overrides: Optional[Dict[str, s
         exit_mode=exit_mode,
         expiry_filter_enabled=_parse_bool(merged.get("EXPIRY_FILTER_ENABLED"), True),
         spot_strike_range_by_underlying=spot_ranges,
-        spike_window_seconds=max(10, get_int("SPIKE_WINDOW_SECONDS", 60)),
+        spike_window_seconds=max(10, get_int("SPIKE_WINDOW_SECONDS", 75)),
         spike_base_min_price=get_float("SPIKE_BASE_MIN_PRICE", 20.0),
         spike_base_max_price=get_float("SPIKE_BASE_MAX_PRICE", 80.0),
         spike_tier1_max_price=get_float("SPIKE_TIER1_MAX_PRICE", 30.0),

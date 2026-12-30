@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from collections import deque
 from datetime import datetime, timedelta
 from typing import Any, Deque, Dict, Optional, Sequence, Tuple
@@ -63,6 +64,7 @@ class OptionBuyingStrategy:
         self._analyzer = analyzer or OptionChainAnalyzer()
         self.last_diagnostic: str = ""
         self.last_ob_decision: Optional[Dict[str, Any]] = None
+        self._price_lock = threading.Lock()
         self._rolling_prices: Dict[int, Deque[Tuple[datetime, float]]] = {}
 
     @staticmethod
@@ -77,14 +79,15 @@ class OptionBuyingStrategy:
         return cfg.spike_tier3_pct
 
     def record_option_price(self, instrument_token: int, ts: datetime, price: float) -> None:
-        """Append `(ts, price)` for rolling 1-minute spike comparisons and prune stale points."""
+        """Append `(ts, price)` for rolling spike-window comparisons and prune stale points."""
         if instrument_token <= 0 or price <= 0:
             return
-        buf = self._rolling_prices.setdefault(instrument_token, deque())
-        buf.append((ts, float(price)))
         cutoff = ts - timedelta(seconds=max(120, self._cfg.spike_window_seconds + 60))
-        while buf and buf[0][0] < cutoff:
-            buf.popleft()
+        with self._price_lock:
+            buf = self._rolling_prices.setdefault(instrument_token, deque())
+            buf.append((ts, float(price)))
+            while buf and buf[0][0] < cutoff:
+                buf.popleft()
 
     def _get_rolling_1m_base_price(
         self,
@@ -94,23 +97,111 @@ class OptionBuyingStrategy:
         using_live: bool,
     ) -> Tuple[Optional[float], str]:
         """
-        Return the lowest sampled price in the trailing `spike_window_seconds` (60s) window
+        Return the lowest sampled price in the trailing `spike_window_seconds` (75s) window
         from today's live rolling samples, falling back only to today's closed 1m bars.
         """
-        buf = self._rolling_prices.get(instrument_token)
-        if buf:
-            window_start = now - timedelta(seconds=self._cfg.spike_window_seconds)
-            window_prices = [
-                px for ts, px in buf if ts.date() == now.date() and window_start <= ts < now
-            ]
-            if window_prices:
-                return min(window_prices), "rolling_low_60s"
+        window_start = now - timedelta(seconds=self._cfg.spike_window_seconds)
+        with self._price_lock:
+            buf = self._rolling_prices.get(instrument_token)
+            if buf:
+                window_prices = [
+                    px for ts, px in buf if ts.date() == now.date() and window_start <= ts < now
+                ]
+                if window_prices:
+                    return min(window_prices), "rolling_low_window"
 
         if using_live and len(option_bars_1m) >= 1 and option_bars_1m[-1].timestamp.date() == now.date():
             return float(option_bars_1m[-1].close), "prev_1m_bar"
         if not using_live and len(option_bars_1m) >= 2 and option_bars_1m[-2].timestamp.date() == now.date():
             return float(option_bars_1m[-2].close), "prev_1m_bar"
         return None, "no_1m_base"
+
+    def _build_spike_signal(
+        self,
+        spec: UnderlyingSpec,
+        spot_price: float,
+        contract: OptionQuote,
+        entry_price: float,
+        ema10: float,
+        base_px: float,
+        move_pct: float,
+        req_pct: float,
+        base_src: str,
+        eval_now: datetime,
+    ) -> TradeSignal:
+        direction = (
+            SignalDirection.BULLISH_CE
+            if contract.option_type == OptionType.CE
+            else SignalDirection.BEARISH_PE
+        )
+        stop_loss = round_to_tick(max(0.5, ema10))
+        tp_target = round_to_tick(entry_price * (1.0 + self._cfg.partial_tp_trigger_pct / 100.0))
+        confidence = min(1.0, round(0.60 + max(0.0, move_pct - req_pct) / 100.0, 3))
+        reason = (
+            f"Spike={move_pct:.1f}%>={req_pct:.0f}% ({base_px:.2f}->{entry_price:.2f}); "
+            f"SL=EMA10({stop_loss:.2f})"
+        )
+        self.last_diagnostic = f"SIGNAL={contract.tradingsymbol} | {reason}"
+        return TradeSignal(
+            underlying=spec.symbol,
+            direction=direction,
+            option_type=contract.option_type,
+            contract=contract,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            target=tp_target,
+            confidence=confidence,
+            reason=reason,
+            timestamp=eval_now,
+            metadata={
+                "spot": spot_price,
+                "base_price_1m": round(base_px, 2),
+                "base_source": base_src,
+                "move_pct": round(move_pct, 2),
+                "required_pct": req_pct,
+                "opt_ema10": round(ema10, 2),
+            },
+        )
+
+    def check_live_spike_tick(
+        self,
+        spec: UnderlyingSpec,
+        contract: OptionQuote,
+        ltp: float,
+        ema10: float,
+        now: datetime,
+        ask: float = 0.0,
+        spot_price: float = 0.0,
+    ) -> Optional[TradeSignal]:
+        """Evaluate a single live WebSocket tick against rolling-window spike tiers and 10 EMA."""
+        if ltp <= 0 or ema10 <= 0:
+            return None
+        base_px, base_src = self._get_rolling_1m_base_price(
+            contract.instrument_token, now, (), using_live=True
+        )
+        if base_px is None or base_px <= 0:
+            return None
+        req_pct = self.required_spike_pct_for_base(base_px, self._cfg)
+        if req_pct is None:
+            return None
+        move_pct = ((ltp - base_px) / base_px) * 100.0
+        if move_pct < req_pct:
+            return None
+        entry_price = round(ask if ask > 0 else ltp, 2)
+        if self._cfg.require_entry_above_ema10 and entry_price <= ema10:
+            return None
+        return self._build_spike_signal(
+            spec=spec,
+            spot_price=spot_price,
+            contract=contract,
+            entry_price=entry_price,
+            ema10=ema10,
+            base_px=base_px,
+            move_pct=move_pct,
+            req_pct=req_pct,
+            base_src=base_src,
+            eval_now=now,
+        )
 
     def evaluate_momentum_spike(
         self,
@@ -206,38 +297,17 @@ class OptionBuyingStrategy:
             return None
 
         _, contract, entry_price, ema10, base_px, move_pct, req_pct, base_src = best_choice
-        direction = (
-            SignalDirection.BULLISH_CE
-            if contract.option_type == OptionType.CE
-            else SignalDirection.BEARISH_PE
-        )
-        stop_loss = round_to_tick(max(0.5, ema10))
-        tp_target = round_to_tick(entry_price * (1.0 + self._cfg.partial_tp_trigger_pct / 100.0))
-        confidence = min(1.0, round(0.60 + max(0.0, move_pct - req_pct) / 100.0, 3))
-        reason = (
-            f"Spike1m={move_pct:.1f}%>={req_pct:.0f}% ({base_px:.2f}->{entry_price:.2f}); "
-            f"SL=EMA10({stop_loss:.2f})"
-        )
-        self.last_diagnostic = f"SIGNAL={contract.tradingsymbol} | {reason}"
-        return TradeSignal(
-            underlying=spec.symbol,
-            direction=direction,
-            option_type=contract.option_type,
+        return self._build_spike_signal(
+            spec=spec,
+            spot_price=snapshot.spot_price,
             contract=contract,
             entry_price=entry_price,
-            stop_loss=stop_loss,
-            target=tp_target,
-            confidence=confidence,
-            reason=reason,
-            timestamp=eval_now,
-            metadata={
-                "spot": snapshot.spot_price,
-                "base_price_1m": round(base_px, 2),
-                "base_source": base_src,
-                "move_pct": round(move_pct, 2),
-                "required_pct": req_pct,
-                "opt_ema10": round(ema10, 2),
-            },
+            ema10=ema10,
+            base_px=base_px,
+            move_pct=move_pct,
+            req_pct=req_pct,
+            base_src=base_src,
+            eval_now=eval_now,
         )
 
     def evaluate(

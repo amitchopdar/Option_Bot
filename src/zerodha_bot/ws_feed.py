@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
 from .candle_aggregator import Candle1mAggregator, Candle5mAggregator
-from .volumetric_order_blocks import to_ist
+from .volumetric_order_blocks import IST, to_ist
 
 
 @dataclass(frozen=True)
@@ -124,7 +124,7 @@ class KiteWebSocketFeed:
         self._log.warning("KiteTicker WebSocket error (%s: %s)", code, reason)
 
     def _on_ticks(self, ws: Any, ticks: List[Dict[str, Any]]) -> None:
-        now = datetime.now()
+        now = datetime.now(IST).replace(tzinfo=None)
         for t in ticks:
             tok = int(t.get("instrument_token") or 0)
             if tok <= 0:

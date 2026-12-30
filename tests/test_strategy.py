@@ -821,16 +821,29 @@ def test_rolling_1m_spike_tiers_and_entry_above_ema10() -> None:
     )
     assert sig_dip is not None
     assert sig_dip.metadata["base_price_1m"] == 32.2
-    assert sig_dip.metadata["base_source"] == "rolling_low_60s"
+    assert sig_dip.metadata["base_source"] == "rolling_low_window"
     assert sig_dip.metadata["move_pct"] >= 40.0
 
-    # Samples older than 60s (e.g. 20.0 at t0 - 70s relative to evaluation) are excluded from the rolling 60s low
+    # 70-second spike (within default 75s window) triggers cleanly; samples >= 75s old are excluded!
+    bars_74 = _make_bars_from_closes([74.0] * 15, start_dt=t0 - timedelta(minutes=15))
+    strat.record_option_price(302, t0, 74.0)
+    strat.record_option_price(302, t0 + timedelta(seconds=12), 79.3)
+    sig_70s = strat.evaluate_momentum_spike(
+        spec,
+        snap,
+        [_quote(302, 24350.0, OptionType.PE, 101.7)],
+        {302: bars_74},
+        now=t0 + timedelta(seconds=70),
+        live_ltp_by_token={302: 101.7},
+    )
+    assert sig_70s is not None and sig_70s.metadata["base_price_1m"] == 74.0
+
     sig_stale_excl = strat.evaluate_momentum_spike(
         spec,
         snap,
         [_quote(301, 24400.0, OptionType.CE, 42.0)],
         {301: bars_dip},
-        now=t0 + timedelta(seconds=95),  # window is [t0+35s, t0+95s): only (t0+54s, 45.5) is in window -> bleed down
+        now=t0 + timedelta(seconds=110),  # window is [t0+35s, t0+110s): only (t0+54s, 45.5) is in window -> bleed down
         live_ltp_by_token={301: 42.0},
     )
     assert sig_stale_excl is None
@@ -863,7 +876,7 @@ def test_rolling_1m_spike_tiers_and_entry_above_ema10() -> None:
     )
     assert sig_915 is not None
     assert sig_915.metadata["base_price_1m"] == 40.0
-    assert sig_915.metadata["base_source"] == "rolling_low_60s"
+    assert sig_915.metadata["base_source"] == "rolling_low_window"
 
 
 def test_inr_profit_staircase_20ema_and_70pct_partial_tp() -> None:
@@ -1734,5 +1747,126 @@ def test_expiry_day_blocks_new_entries_after_1450_but_allows_expiry_minus_one(tm
         # BANKNIFTY is expiring today (14:30:30 > 14:30) -> skipped; NIFTY expires tomorrow -> enters!
         assert rep.orders_opened == 1
         assert [p.underlying for p in bot.open_positions] == ["NIFTY"]
+    finally:
+        bot.close()
+
+
+def test_live_ws_spike_subscription_and_instant_trigger(tmp_path: Path) -> None:
+    """
+    Verify:
+    1. `run_cycle` subscribes all in-band MOMENTUM_SPIKE candidate tokens on WS.
+    2. Live WS ticks update the 75s rolling low and fire instant entry before the next REST poll.
+    """
+    from zerodha_bot.bot import TradingBot
+    from zerodha_bot.config import BotConfig, RiskConfig
+    from zerodha_bot.kite_adapter import BrokerClient
+    from zerodha_bot.models import BotMode, OrderRequest, OrderResult, OrderStatus, OrderType, Side
+    from zerodha_bot.ws_feed import LiveTick
+
+    class _WsInstantSpikeBroker(BrokerClient):
+        def __init__(self) -> None:
+            self.subscribed: list[int] = []
+            self.orders: list[OrderRequest] = []
+
+        def validate_session(self) -> bool:
+            return True
+
+        def get_nearest_futures(self, spec) -> FuturesContract:
+            raise NotImplementedError
+
+        def get_weekly_option_chain(self, spec, strikes_each_side: int = 8) -> OptionChainSnapshot:
+            q_pe = OptionQuote(
+                "SENSEX26DEC81400PE",
+                9001,
+                "BFO",
+                "SENSEX",
+                date(2026, 12, 31),
+                81400.0,
+                OptionType.PE,
+                20,
+                74.0,
+                73.8,
+                74.0,
+                500_000,
+                10_000,
+                50_000,
+            )
+            return OptionChainSnapshot(
+                "SENSEX",
+                81900.0,
+                82000.0,
+                date(2026, 12, 31),
+                81900.0,
+                datetime(2026, 12, 30, 13, 5, 40),
+                calls={},
+                puts={81400.0: q_pe},
+            )
+
+        def get_1m_bars(self, instrument_token: int, exchange: str, tradingsymbol: str, lookback_bars: int = 240) -> list[Bar1m]:
+            return _make_bars_from_closes([72.0] * 15, start_dt=datetime(2026, 12, 30, 12, 50))
+
+        def get_quote_ltp(self, exchange: str, tradingsymbol: str) -> float:
+            return 97.5
+
+        def ensure_ws_subscribed(self, tokens: list[int]) -> None:
+            for t in tokens:
+                if t not in self.subscribed:
+                    self.subscribed.append(t)
+
+        def place_order(self, request: OrderRequest) -> OrderResult:
+            self.orders.append(request)
+            oid = f"WS-{len(self.orders)}"
+            if request.order_type in (OrderType.SL, OrderType.SLM):
+                return OrderResult(oid, OrderStatus.OPEN, request.tradingsymbol, request.side, request.order_type, request.quantity, request.trigger_price, datetime.now(), request.tag)
+            return OrderResult(oid, OrderStatus.COMPLETE, request.tradingsymbol, request.side, request.order_type, request.quantity, 97.5, datetime.now(), request.tag)
+
+        def modify_order(self, order_id: str, trigger_price: float = 0.0, price: float = 0.0, quantity: int = 0) -> bool:
+            return True
+
+        def cancel_order(self, order_id: str) -> bool:
+            return True
+
+        def get_order_status(self, order_id: str) -> OrderResult | None:
+            return None
+
+        def find_order_by_tag(self, tag: str) -> OrderResult | None:
+            return None
+
+        def get_net_positions(self) -> dict[str, int]:
+            return {}
+
+        def get_available_margin(self) -> float:
+            return 100_000.0
+
+    broker = _WsInstantSpikeBroker()
+    cfg = BotConfig(
+        mode=BotMode.LIVE,
+        use_simulated_feed=False,
+        underlyings=["SENSEX"],
+        db_path=str(tmp_path / "ws_instant.sqlite"),
+        risk=RiskConfig(),
+        strategy=StrategyConfig(),
+    )
+    assert cfg.strategy.spike_window_seconds == 75
+    bot = TradingBot(cfg, broker=broker)
+    try:
+        t_scan = datetime(2026, 12, 30, 13, 5, 40)
+        rep = bot.run_cycle(override_now=t_scan)
+        assert rep.orders_opened == 0
+        assert 9001 in broker.subscribed
+
+        # Intrabar dip to 73.5 @ t+10s, then spike +32.7% to 97.5 @ t+72s (inside 75s window) via WS tick
+        bot._on_ws_tick(LiveTick(9001, 73.5, 50_000, 500_000, 73.4, 73.5, t_scan + timedelta(seconds=10)))
+        assert not bot._trigger_wake_event.is_set()
+
+        t_hit = t_scan + timedelta(seconds=72)
+        bot._on_ws_tick(LiveTick(9001, 97.5, 55_000, 500_000, 97.4, 97.5, t_hit))
+        assert bot._trigger_wake_event.is_set()
+
+        opened = bot._process_pending_ws_triggers(override_now=t_hit)
+        assert opened == 1
+        assert len(bot.open_positions) == 1
+        assert bot.open_positions[0].tradingsymbol == "SENSEX26DEC81400PE"
+        assert bot.open_positions[0].entry_price == 97.5
     finally:
         bot.close()

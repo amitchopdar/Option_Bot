@@ -150,18 +150,11 @@ class ExecutionEngine:
                 price=limit_price,
                 tag=tag,
             )
-            entry_order = self._submit_idempotent(req)
-            entry_order = self._await_fill(entry_order)
+            entry_order = self._submit_and_confirm_live_order(req, cancel_safely=False)
             if entry_order.status != OrderStatus.COMPLETE:
-                if entry_order.status in (OrderStatus.OPEN, OrderStatus.PENDING):
-                    self._broker.cancel_order(entry_order.order_id)
-                    final_check = self._broker.get_order_status(entry_order.order_id)
-                    if final_check is not None and final_check.status == OrderStatus.COMPLETE:
-                        entry_order = final_check
-                if entry_order.status != OrderStatus.COMPLETE:
-                    raise RuntimeError(
-                        f"Entry order {entry_order.order_id} did not fill (status={entry_order.status.value})"
-                    )
+                raise RuntimeError(
+                    f"Entry order {entry_order.order_id} did not fill (status={entry_order.status.value})"
+                )
             orders.append(entry_order)
             fill_price = entry_order.average_price if entry_order.average_price > 0 else signal.entry_price
 
@@ -282,6 +275,59 @@ class ExecutionEngine:
                 return existing
             raise
 
+    def _submit_and_confirm_live_order(
+        self, req: OrderRequest, cancel_safely: bool = True
+    ) -> OrderResult:
+        """Submit live order, await fill/terminal status, and cancel lingering open orders."""
+        order = self._submit_idempotent(req)
+        order = self._await_fill(order)
+        if order.status in (OrderStatus.OPEN, OrderStatus.PENDING):
+            if cancel_safely:
+                self._safe_cancel_order(order.order_id)
+            else:
+                self._broker.cancel_order(order.order_id)
+            final_check = self._broker.get_order_status(order.order_id)
+            if final_check is not None:
+                order = final_check
+        return order
+
+    def _resize_or_replace_broker_sl(self, position: Position, target_qty: int) -> bool:
+        """Adjust resting broker SL quantity (or cancel/replace if modify fails)."""
+        if not position.broker_sl_order_id or position.manual_override:
+            return False
+        if target_qty <= 0:
+            self._safe_cancel_order(position.broker_sl_order_id)
+            position.broker_sl_order_id = None
+            return True
+        trig = round_to_tick(position.stop_loss)
+        lim = self._sl_limit_price(trig)
+        try:
+            ok = self._broker.modify_order(
+                position.broker_sl_order_id,
+                trigger_price=trig,
+                price=lim,
+                quantity=target_qty,
+            )
+            if ok is False:
+                raise RuntimeError("modify_order returned False")
+            return True
+        except Exception:
+            if self._check_external_sl_removal(position):
+                return False
+            self._safe_cancel_order(position.broker_sl_order_id)
+            sl_req = self._build_broker_sl_request(
+                tradingsymbol=position.tradingsymbol,
+                exchange=position.exchange,
+                quantity=target_qty,
+                trigger_price=trig,
+            )
+            new_sl = self._broker.place_order(sl_req)
+            if new_sl.status in (OrderStatus.REJECTED, OrderStatus.CANCELLED):
+                position.broker_sl_order_id = None
+                return False
+            position.broker_sl_order_id = new_sl.order_id
+            return True
+
     def _safe_cancel_order(self, order_id: str) -> None:
         """Cancel a broker order without crashing if already filled, cancelled, or expired."""
         try:
@@ -341,7 +387,7 @@ class ExecutionEngine:
         exit_reason: str,
         now: Optional[datetime] = None,
     ) -> tuple[OrderResult, float]:
-        """Book partial profit (50% / ceil lots) and adjust resting broker SL to breakeven/remaining qty."""
+        """Book partial profit after freeing resting broker SL margin, verifying fill status."""
         ts = now or datetime.now()
         sell_qty = min(sell_quantity, position.quantity)
 
@@ -362,6 +408,33 @@ class ExecutionEngine:
             )
             self._paper_cash += fill_price * sell_qty
         else:
+            remaining_qty = max(0, position.quantity - sell_qty)
+            sl_resized = False
+            if position.broker_sl_order_id and not position.manual_override:
+                sl_stat = self._broker.get_order_status(position.broker_sl_order_id)
+                if sl_stat and sl_stat.status == OrderStatus.COMPLETE:
+                    sl_fill = sl_stat.average_price if sl_stat.average_price > 0 else exit_price_hint
+                    self._finalize_closed_position(position, sl_fill, "BROKER_SL_HIT", ts)
+                    return sl_stat, 0.0
+                if self._check_external_sl_removal(position):
+                    return (
+                        OrderResult(
+                            order_id=f"CANCELLED-{uuid.uuid4().hex[:8].upper()}",
+                            status=OrderStatus.CANCELLED,
+                            tradingsymbol=position.tradingsymbol,
+                            side=Side.SELL,
+                            order_type=OrderType.MARKET,
+                            quantity=sell_qty,
+                            average_price=0.0,
+                            timestamp=ts,
+                            tag="zbot_ptp_skip",
+                            message="Skipped partial TP because broker SL was externally removed",
+                        ),
+                        0.0,
+                    )
+                # Reduce/free resting broker SL qty BEFORE selling so Zerodha does not require short margin.
+                sl_resized = self._resize_or_replace_broker_sl(position, remaining_qty)
+
             req = OrderRequest(
                 tradingsymbol=position.tradingsymbol,
                 exchange=position.exchange,
@@ -371,7 +444,19 @@ class ExecutionEngine:
                 order_type=OrderType.MARKET,
                 tag=f"zb_p_{uuid.uuid4().hex[:10]}",
             )
-            order = self._submit_idempotent(req)
+            order = self._submit_and_confirm_live_order(req, cancel_safely=True)
+            if order.status != OrderStatus.COMPLETE:
+                if sl_resized and not position.manual_override and position.quantity > 0:
+                    self._resize_or_replace_broker_sl(position, position.quantity)
+                logging.getLogger("zerodha_bot.execution").warning(
+                    "Partial SELL %d %s (%s) did not complete (status=%s): %s",
+                    sell_qty,
+                    position.tradingsymbol,
+                    exit_reason,
+                    order.status.value,
+                    order.message,
+                )
+                return order, 0.0
             fill_price = order.average_price if order.average_price > 0 else exit_price_hint
 
         charges = estimate_zerodha_option_charges(position.entry_price, fill_price, sell_qty)
@@ -385,29 +470,6 @@ class ExecutionEngine:
 
         if self._cfg.mode == BotMode.PAPER:
             self._paper_cash -= charges
-        elif not position.manual_override and position.broker_sl_order_id and position.quantity > 0:
-            if not self._check_external_sl_removal(position):
-                trig = round_to_tick(position.stop_loss)
-                lim = self._sl_limit_price(trig)
-                try:
-                    self._broker.modify_order(
-                        position.broker_sl_order_id,
-                        trigger_price=trig,
-                        price=lim,
-                        quantity=position.quantity,
-                    )
-                except Exception:
-                    if not self._check_external_sl_removal(position):
-                        # Fallback: cancel old full-qty SL and place new SL for remaining qty
-                        self._safe_cancel_order(position.broker_sl_order_id)
-                        sl_req = self._build_broker_sl_request(
-                            tradingsymbol=position.tradingsymbol,
-                            exchange=position.exchange,
-                            quantity=position.quantity,
-                            trigger_price=trig,
-                        )
-                        new_sl = self._broker.place_order(sl_req)
-                        position.broker_sl_order_id = new_sl.order_id
 
         return order, net_partial
 
@@ -456,6 +518,7 @@ class ExecutionEngine:
             self._paper_cash += fill_price * position.quantity
         else:
             # Check/cancel resting broker SL order BEFORE placing exit sell to prevent double-sell.
+            cancelled_sl = False
             if position.broker_sl_order_id:
                 sl_status = self._broker.get_order_status(position.broker_sl_order_id)
                 if sl_status and sl_status.status == OrderStatus.COMPLETE:
@@ -471,6 +534,7 @@ class ExecutionEngine:
                     OrderStatus.REJECTED,
                 ):
                     self._safe_cancel_order(position.broker_sl_order_id)
+                    cancelled_sl = True
 
             req = OrderRequest(
                 tradingsymbol=position.tradingsymbol,
@@ -481,7 +545,35 @@ class ExecutionEngine:
                 order_type=OrderType.MARKET,
                 tag=f"zb_x_{uuid.uuid4().hex[:10]}",
             )
-            order = self._submit_idempotent(req)
+            order = self._submit_and_confirm_live_order(req, cancel_safely=True)
+            if order.status != OrderStatus.COMPLETE:
+                if (
+                    cancelled_sl
+                    and self._cfg.enable_broker_sl_order
+                    and not position.manual_override
+                    and position.quantity > 0
+                ):
+                    sl_req = self._build_broker_sl_request(
+                        tradingsymbol=position.tradingsymbol,
+                        exchange=position.exchange,
+                        quantity=position.quantity,
+                        trigger_price=position.stop_loss,
+                    )
+                    new_sl = self._broker.place_order(sl_req)
+                    position.broker_sl_order_id = (
+                        new_sl.order_id
+                        if new_sl.status not in (OrderStatus.REJECTED, OrderStatus.CANCELLED)
+                        else None
+                    )
+                logging.getLogger("zerodha_bot.execution").warning(
+                    "Exit SELL %d %s (%s) did not complete (status=%s): %s",
+                    position.quantity,
+                    position.tradingsymbol,
+                    exit_reason,
+                    order.status.value,
+                    order.message,
+                )
+                return order
             fill_price = order.average_price if order.average_price > 0 else exit_price_hint
 
         rem_charges = estimate_zerodha_option_charges(position.entry_price, fill_price, position.quantity)

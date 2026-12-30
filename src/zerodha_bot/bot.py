@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from .config import BotConfig, UnderlyingSpec
 from .execution import ExecutionEngine
 from .kite_adapter import BrokerClient, KiteConnectClient, SimulatedMarketFeed
-from .models import ArmedTrigger, Bar1m, BotMode, OptionChainSnapshot, OptionType, Position, TradeSignal
+from .models import ArmedTrigger, Bar1m, BotMode, OptionChainSnapshot, OptionType, OrderResult, OrderStatus, Position, TradeSignal
 from .notifier import Notifier, NullNotifier, TelegramNotifier
 from .option_chain import OptionChainAnalyzer, is_expiry_or_minus_one_day
 from .risk import RiskManager
@@ -88,6 +88,7 @@ class TradingBot:
         self._ws_pos_lock = threading.Lock()
         self._pos_id_to_token: Dict[str, int] = {}
         self._ws_pos_watch: Dict[int, Dict[str, float]] = {}
+        self._order_fail_alert_ts: Dict[str, datetime] = {}
 
         if config.volumetric_ob.enabled and config.volumetric_ob.mode.upper() != "OFF":
             state_dir = Path(config.volumetric_ob.state_dir)
@@ -249,6 +250,30 @@ class TradingBot:
             f"{pos.tradingsymbol} @ {exit_px:.2f} ({pos.exit_reason})\n"
             f"Net PnL: INR {pos.realized_pnl:.2f} | Charges: INR {pos.charges:.2f}"
             f"{override_note}",
+        )
+
+    def _notify_order_failure(
+        self, pos: Position, action_label: str, order: OrderResult, now: datetime
+    ) -> None:
+        """Log and rate-limit Telegram alerts when a partial TP or exit SELL is rejected/unfilled."""
+        self._log.warning(
+            "%s ORDER FAILED [%s] SELL %d %s | status=%s | %s",
+            action_label,
+            pos.underlying,
+            order.quantity,
+            pos.tradingsymbol,
+            order.status.value,
+            order.message,
+        )
+        key = f"{pos.position_id}:{action_label}:{order.status.value}"
+        last_sent = self._order_fail_alert_ts.get(key)
+        if last_sent is not None and (now - last_sent).total_seconds() < 60.0:
+            return
+        self._order_fail_alert_ts[key] = now
+        self._notifier.send(
+            f"{action_label} REJECTED {pos.underlying}",
+            f"SELL {order.quantity} {pos.tradingsymbol} did NOT fill "
+            f"({order.status.value}: {order.message}).\nRemaining Qty stays {pos.quantity}.",
         )
 
     def _on_ws_tick(self, tick: Any) -> None:
@@ -414,10 +439,15 @@ class TradingBot:
             ltp = self._broker.get_quote_ltp(pos.exchange, pos.tradingsymbol)
             order = self._execution.close_position(pos, ltp, "TELEGRAM_SQUAREOFF", now=now)
             self._storage.log_order(order, self._cfg.mode.value)
-            self._record_closed_position_event(pos, ltp, now)
-            lines.append(
-                f"Closed {pos.tradingsymbol} @ {pos.exit_price or ltp:.2f} | Net PnL: INR {pos.realized_pnl:.2f}"
-            )
+            if not pos.is_open:
+                self._record_closed_position_event(pos, ltp, now)
+                lines.append(
+                    f"Closed {pos.tradingsymbol} @ {pos.exit_price or ltp:.2f} | Net PnL: INR {pos.realized_pnl:.2f}"
+                )
+            else:
+                lines.append(
+                    f"Failed closing {pos.tradingsymbol} ({order.status.value}: {order.message})"
+                )
         self._open_positions = [p for p in self._open_positions if p.is_open]
         return "\n".join(lines)
 
@@ -825,8 +855,11 @@ class TradingBot:
                     if exit_reason:
                         order = self._execution.close_position(pos, ltp, exit_reason, now=now)
                         self._storage.log_order(order, self._cfg.mode.value)
-                        self._record_closed_position_event(pos, ltp, now)
-                        orders_closed += 1
+                        if not pos.is_open:
+                            self._record_closed_position_event(pos, ltp, now)
+                            orders_closed += 1
+                        else:
+                            self._notify_order_failure(pos, exit_reason, order, now)
                     elif pos.manual_override:
                         self._sync_ws_position_watch(pos, tok)
                         self._storage.upsert_position(pos, self._cfg.mode.value)
@@ -841,11 +874,18 @@ class TradingBot:
                             tp_ord, net_tp = self._execution.partial_close_position(
                                 pos, tp_qty, ltp, f"{tp_label}_PARTIAL_BOOK", now=now
                             )
+                            self._storage.log_order(tp_ord, self._cfg.mode.value)
+                            if not pos.is_open:
+                                self._record_closed_position_event(pos, pos.current_price, now)
+                                orders_closed += 1
+                                break
+                            if tp_ord.status != OrderStatus.COMPLETE:
+                                self._notify_order_failure(pos, tp_label, tp_ord, now)
+                                break
                             if tp_stage == 1:
                                 pos.partial_profit_booked = True
                             else:
                                 pos.tp2_profit_booked = True
-                            self._storage.log_order(tp_ord, self._cfg.mode.value)
                             self._log.info(
                                 "%s PARTIAL [%s] SELL %d %s @ %.2f | RemQty=%d | PartialNet=INR %.2f",
                                 tp_label,
@@ -886,8 +926,9 @@ class TradingBot:
                                             "OB_OPPOSING_PARTIAL_BOOK",
                                             now=now,
                                         )
-                                        pos.partial_profit_booked = True
                                         self._storage.log_order(part_ord, self._cfg.mode.value)
+                                        if part_ord.status == OrderStatus.COMPLETE and pos.is_open:
+                                            pos.partial_profit_booked = True
                                 if (
                                     advice.get("should_partial_book")
                                     or advice.get("tighten_trailing_sl")

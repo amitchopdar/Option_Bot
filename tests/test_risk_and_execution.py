@@ -291,3 +291,107 @@ def test_default_config_lot_size_trade_cap_and_market_entry() -> None:
     assert broker.orders[0].order_type == OrderType.MARKET
     assert broker.orders[0].price == 0.0
     assert pos.quantity == 65
+
+
+def test_partial_close_resizes_sl_before_sell_and_ignores_rejected_tp_or_exit() -> None:
+    class _OrderTraceBroker(_MockLiveBroker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.events: List[tuple[str, str, int]] = []
+            self.reject_next_market_sell = False
+
+        def place_order(self, request: OrderRequest) -> OrderResult:
+            self._seq += 1
+            oid = f"TRACE-{self._seq}"
+            self.orders.append(request)
+            if request.order_type in (OrderType.SL, OrderType.SLM):
+                self.events.append(("SL_PLACE", oid, request.quantity))
+                return OrderResult(
+                    order_id=oid,
+                    status=OrderStatus.OPEN,
+                    tradingsymbol=request.tradingsymbol,
+                    side=request.side,
+                    order_type=request.order_type,
+                    quantity=request.quantity,
+                    average_price=request.trigger_price,
+                    timestamp=datetime.now(),
+                    tag=request.tag,
+                )
+            if request.side == Side.SELL and self.reject_next_market_sell:
+                self.events.append(("SELL_REJECTED", oid, request.quantity))
+                return OrderResult(
+                    order_id=oid,
+                    status=OrderStatus.REJECTED,
+                    tradingsymbol=request.tradingsymbol,
+                    side=request.side,
+                    order_type=request.order_type,
+                    quantity=request.quantity,
+                    average_price=104.65,
+                    timestamp=datetime.now(),
+                    tag=request.tag,
+                    message="Insufficient funds. Check orderbook for open orders.",
+                )
+            self.events.append(("SELL_OK" if request.side == Side.SELL else "BUY_OK", oid, request.quantity))
+            delta = request.quantity if request.side == Side.BUY else -request.quantity
+            self.net_positions[request.tradingsymbol] = self.net_positions.get(request.tradingsymbol, 0) + delta
+            return OrderResult(
+                order_id=oid,
+                status=OrderStatus.COMPLETE,
+                tradingsymbol=request.tradingsymbol,
+                side=request.side,
+                order_type=request.order_type,
+                quantity=request.quantity,
+                average_price=52.95 if request.side == Side.BUY else 105.0,
+                timestamp=datetime.now(),
+                tag=request.tag,
+            )
+
+        def modify_order(
+            self, order_id: str, trigger_price: float = 0.0, price: float = 0.0, quantity: int = 0
+        ) -> bool:
+            self.events.append(("SL_MODIFY", order_id, quantity))
+            return super().modify_order(order_id, trigger_price=trigger_price, price=price, quantity=quantity)
+
+    cfg = BotConfig(mode=BotMode.LIVE, use_simulated_feed=False, enable_broker_sl_order=True)
+    broker = _OrderTraceBroker()
+    engine = ExecutionEngine(cfg, broker)
+    sig = _sample_signal("SENSEX", entry_price=52.95)
+    pos, _ = engine.open_position(sig, quantity=120)
+    assert pos.broker_sl_order_id == "TRACE-2"
+
+    # 1. Rejected partial SELL must NOT book PnL or shrink position qty, and must restore SL back to 120
+    broker.events.clear()
+    broker.reject_next_market_sell = True
+    rej_ord, net_rej = engine.partial_close_position(pos, 60, 104.65, "TP1_PARTIAL_BOOK")
+    assert rej_ord.status == OrderStatus.REJECTED
+    assert net_rej == 0.0
+    assert pos.quantity == 120
+    assert pos.partial_realized_pnl == 0.0
+    assert pos.charges == 0.0
+    assert broker.events == [
+        ("SL_MODIFY", "TRACE-2", 60),
+        ("SELL_REJECTED", "TRACE-3", 60),
+        ("SL_MODIFY", "TRACE-2", 120),
+    ]
+
+    # 2. Successful partial SELL modifies resting SL from 120 -> 60 BEFORE placing the SELL order
+    broker.events.clear()
+    broker.reject_next_market_sell = False
+    ok_ord, net_ok = engine.partial_close_position(pos, 60, 105.0, "TP1_PARTIAL_BOOK")
+    assert ok_ord.status == OrderStatus.COMPLETE
+    assert net_ok > 0.0
+    assert pos.quantity == 60
+    assert broker.events == [
+        ("SL_MODIFY", "TRACE-2", 60),
+        ("SELL_OK", "TRACE-4", 60),
+    ]
+
+    # 3. Rejected full exit must keep position open and restore resting broker SL for remaining 60 qty
+    broker.events.clear()
+    broker.reject_next_market_sell = True
+    rej_exit = engine.close_position(pos, 105.0, "TRAILING_SL")
+    assert rej_exit.status == OrderStatus.REJECTED
+    assert pos.is_open is True
+    assert pos.quantity == 60
+    assert pos.broker_sl_order_id == "TRACE-6"
+    assert broker.events[-1] == ("SL_PLACE", "TRACE-6", 60)

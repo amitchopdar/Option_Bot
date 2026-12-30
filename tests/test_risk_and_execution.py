@@ -400,8 +400,17 @@ def test_partial_close_resizes_sl_before_sell_and_ignores_rejected_tp_or_exit() 
 def test_rolling_realized_peak_kill_switch_and_sqlite_persistence(tmp_path) -> None:
     from zerodha_bot.bot import TradingBot
     from zerodha_bot.models import Position
+    from zerodha_bot.notifier import Notifier
     from zerodha_bot.storage import BotStorage
     from zerodha_bot.volumetric_order_blocks import IST
+
+    class _CapNotifier(Notifier):
+        def __init__(self) -> None:
+            self.messages: List[tuple[str, str]] = []
+
+        def send(self, title: str, message: str) -> bool:
+            self.messages.append((title, message))
+            return True
 
     now = datetime(2026, 12, 30, 10, 0)
     risk = RiskManager(
@@ -542,6 +551,7 @@ def test_rolling_realized_peak_kill_switch_and_sqlite_persistence(tmp_path) -> N
     finally:
         store.close()
 
+    cap_notifier = _CapNotifier()
     bot = TradingBot(
         BotConfig(
             mode=BotMode.LIVE,
@@ -552,6 +562,7 @@ def test_rolling_realized_peak_kill_switch_and_sqlite_persistence(tmp_path) -> N
             strategy=StrategyConfig(),
         ),
         broker=_MockLiveBroker(),
+        notifier=cap_notifier,
     )
     try:
         assert bot._risk.peak_realized_pnl_today == 8_000.0
@@ -559,5 +570,13 @@ def test_rolling_realized_peak_kill_switch_and_sqlite_persistence(tmp_path) -> N
         assert bot._risk.realized_pnl_today(bot.open_positions) == 7_500.0
         assert bot._risk.total_daily_pnl(bot.open_positions) == 7_500.0
         assert "Realized Peak: INR 8000.00 | Rolling Kill-Switch: INR 3000.00" in bot._format_status()
+
+        # When open runner drops to -5,000 unrealized -> total = +2,500 <= +3,000 floor -> sends alert ONCE per day
+        bot.open_positions[0].current_price = 50.0 - (5_000.0 / 90.0)
+        bot._maybe_send_kill_switch_alert(t_open + timedelta(minutes=20))
+        bot._maybe_send_kill_switch_alert(t_open + timedelta(minutes=21))
+        ks_msgs = [(t, m) for t, m in cap_notifier.messages if t == "DAILY KILL-SWITCH TRIGGERED"]
+        assert len(ks_msgs) == 1
+        assert "Realized Peak: INR 8000.00 | Floor: INR 3000.00" in ks_msgs[0][1]
     finally:
         bot.close()

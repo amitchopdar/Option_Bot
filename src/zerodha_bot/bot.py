@@ -81,6 +81,7 @@ class TradingBot:
         self._risk.sync_realized_peak(self._open_positions, datetime.now(IST).replace(tzinfo=None))
         self._paused: bool = False
         self._eod_summary_sent_date: Optional[date] = None
+        self._kill_switch_alert_sent_date: Optional[date] = None
         self._morning_login_prompted_date: Optional[date] = None
         self._token_refreshed_date: Optional[date] = None
         self._auth_blocked_today: bool = False
@@ -626,6 +627,30 @@ class TradingBot:
         )
         self._eod_summary_sent_date = now.date()
 
+    def _maybe_send_kill_switch_alert(self, now: datetime) -> None:
+        if (
+            self._kill_switch_alert_sent_date == now.date()
+            or not self._risk.is_kill_switch_triggered(self._open_positions)
+        ):
+            return
+        self._kill_switch_alert_sent_date = now.date()
+        daily_pnl = self._risk.total_daily_pnl(self._open_positions)
+        peak = self._risk.peak_realized_pnl_today
+        floor = self._risk.kill_switch_floor_inr
+        self._log.warning(
+            "DAILY KILL-SWITCH TRIGGERED | DailyPnL=INR %.2f | RealizedPeak=INR %.2f | Floor=INR %.2f",
+            daily_pnl,
+            peak,
+            floor,
+        )
+        self._notifier.send(
+            "DAILY KILL-SWITCH TRIGGERED",
+            f"Rolling kill-switch reached for {now.date().isoformat()}.\n"
+            f"Bot Daily PnL: INR {daily_pnl:.2f}\n"
+            f"Realized Peak: INR {peak:.2f} | Floor: INR {floor:.2f}\n"
+            f"New bot entries are HALTED for the rest of today.",
+        )
+
     def _should_square_off(self, now: datetime) -> bool:
         if not self._cfg.respect_market_hours:
             return False
@@ -719,6 +744,7 @@ class TradingBot:
         if self._auth_blocked_today or (
             not self._is_market_open_for_session(now) and not self._open_positions
         ):
+            self._maybe_send_kill_switch_alert(now)
             self._maybe_send_eod_summary(now)
             self._log.debug("Skipping scan (%s; auth_blocked=%s).", now.strftime("%H:%M:%S"), self._auth_blocked_today)
             return CycleReport(
@@ -1151,6 +1177,7 @@ class TradingBot:
                 else:
                     self._notifier.send(f"ERROR {symbol}", str(exc))
 
+        self._maybe_send_kill_switch_alert(now)
         self._maybe_send_eod_summary(now)
         return CycleReport(
             timestamp=now,

@@ -395,3 +395,169 @@ def test_partial_close_resizes_sl_before_sell_and_ignores_rejected_tp_or_exit() 
     assert pos.quantity == 60
     assert pos.broker_sl_order_id == "TRACE-6"
     assert broker.events[-1] == ("SL_PLACE", "TRACE-6", 60)
+
+
+def test_rolling_realized_peak_kill_switch_and_sqlite_persistence(tmp_path) -> None:
+    from zerodha_bot.bot import TradingBot
+    from zerodha_bot.models import Position
+    from zerodha_bot.storage import BotStorage
+    from zerodha_bot.volumetric_order_blocks import IST
+
+    now = datetime(2026, 12, 30, 10, 0)
+    risk = RiskManager(
+        RiskConfig(
+            lots_per_trade=4,
+            max_daily_loss_inr=5_000.0,
+            max_open_positions=3,
+            max_trades_per_day=60,
+            cooldown_after_sl_seconds=300,
+        )
+    )
+    assert risk.peak_realized_pnl_today == 0.0
+    assert risk.kill_switch_floor_inr == -5_000.0
+
+    # Trade 1 books +8,000 -> rolling peak = 8,000, kill-switch floor trails to +3,000
+    risk.record_exit(8_000.0, "TRAILING_SL", now)
+    assert risk.peak_realized_pnl_today == 8_000.0
+    assert risk.kill_switch_floor_inr == 3_000.0
+
+    # Trade 2 books -2,000 -> realized drops to 6,000, peak stays 8,000, floor stays +3,000
+    risk.record_exit(-2_000.0, "STOP_LOSS", now + timedelta(minutes=10))
+    assert risk.peak_realized_pnl_today == 8_000.0
+    assert risk.kill_switch_floor_inr == 3_000.0
+
+    # Open Trade 3: normal -2,000 MTM pullback (total = +4,000 > +3,000) does NOT trigger
+    open_pos = Position(
+        position_id="POS-OPEN-3",
+        underlying="NIFTY",
+        tradingsymbol="NIFTY26DEC25500CE",
+        exchange="NFO",
+        expiry=date(2026, 12, 31),
+        strike=25500.0,
+        option_type=OptionType.CE,
+        quantity=260,
+        lot_size=65,
+        entry_price=50.0,
+        current_price=42.31,  # unrealized ~= -1,999.4 -> total > 3,000
+        stop_loss=35.0,
+        target=100.0,
+        highest_price=70.0,  # Note: open MTM high must NOT raise realized peak!
+        trailing_active=False,
+        opened_at=now + timedelta(minutes=20),
+        entry_order_id="ENT-3",
+    )
+    assert risk.peak_realized_pnl_today == 8_000.0
+    assert risk.is_kill_switch_triggered([open_pos]) is False
+
+    # Trade 3 drops to -3,100 unrealized (total = 6,000 - 3,100 = +2,900 <= +3,000) -> TRIGGERED!
+    open_pos.current_price = 38.0  # -12 * 260 = -3,120 -> total = 2,880 <= 3,000
+    assert risk.is_kill_switch_triggered([open_pos]) is True
+    dec = risk.evaluate_entry(_sample_signal("BANKNIFTY", 50.0), DEFAULT_UNDERLYINGS["BANKNIFTY"], [open_pos], 100_000.0, now + timedelta(minutes=21))
+    assert dec.allowed is False
+    assert "rolling kill-switch" in dec.reason.lower()
+
+    # Next trading day resets peak back to 0.0 (floor = -5,000)
+    risk.reset_if_new_day(datetime(2026, 12, 31, 9, 15))
+    assert risk.peak_realized_pnl_today == 0.0
+    assert risk.kill_switch_floor_inr == -5_000.0
+
+    # Persistence check across BotStorage + TradingBot restart (including partial_realized_pnl without double-count)
+    db_path = tmp_path / "rolling_ks.sqlite"
+    store = BotStorage(str(db_path))
+    try:
+        t_open = datetime.now(IST).replace(tzinfo=None, hour=9, minute=20, second=0, microsecond=0)
+        closed_win = Position(
+            position_id="POS-W1",
+            underlying="SENSEX",
+            tradingsymbol="SENSEX26DEC83400CE",
+            exchange="BFO",
+            expiry=t_open.date(),
+            strike=83400.0,
+            option_type=OptionType.CE,
+            quantity=120,
+            lot_size=20,
+            entry_price=50.0,
+            current_price=116.67,
+            stop_loss=90.0,
+            target=100.0,
+            highest_price=120.0,
+            trailing_active=True,
+            opened_at=t_open,
+            entry_order_id="E-W1",
+            closed_at=t_open + timedelta(minutes=5),
+            exit_price=116.67,
+            exit_reason="TRAILING_SL",
+            realized_pnl=8_000.0,
+        )
+        closed_loss = Position(
+            position_id="POS-L1",
+            underlying="NIFTY",
+            tradingsymbol="NIFTY26DEC25500CE",
+            exchange="NFO",
+            expiry=t_open.date(),
+            strike=25500.0,
+            option_type=OptionType.CE,
+            quantity=260,
+            lot_size=65,
+            entry_price=50.0,
+            current_price=42.31,
+            stop_loss=42.31,
+            target=100.0,
+            highest_price=55.0,
+            trailing_active=False,
+            opened_at=t_open + timedelta(minutes=10),
+            entry_order_id="E-L1",
+            closed_at=t_open + timedelta(minutes=12),
+            exit_price=42.31,
+            exit_reason="STOP_LOSS",
+            realized_pnl=-2_000.0,
+        )
+        # Open position that already booked +1,500 partial TP1 (realized now = 6,000 + 1,500 = 7,500; peak still 8,000!)
+        open_runner = Position(
+            position_id="POS-R1",
+            underlying="BANKNIFTY",
+            tradingsymbol="BANKNIFTY26DEC63000CE",
+            exchange="NFO",
+            expiry=t_open.date(),
+            strike=63000.0,
+            option_type=OptionType.CE,
+            quantity=90,
+            lot_size=30,
+            initial_quantity=180,
+            partial_profit_booked=True,
+            partial_realized_pnl=1_500.0,
+            entry_price=50.0,
+            current_price=50.0,
+            stop_loss=50.0,
+            target=100.0,
+            highest_price=100.0,
+            trailing_active=True,
+            opened_at=t_open + timedelta(minutes=15),
+            entry_order_id="E-R1",
+        )
+        store.upsert_position(closed_win, "live")
+        store.upsert_position(closed_loss, "live")
+        store.upsert_position(open_runner, "live")
+        store.upsert_daily_peak_pnl(t_open.date(), "live", 8_000.0)
+    finally:
+        store.close()
+
+    bot = TradingBot(
+        BotConfig(
+            mode=BotMode.LIVE,
+            use_simulated_feed=False,
+            underlyings=["BANKNIFTY"],
+            db_path=str(db_path),
+            risk=RiskConfig(max_daily_loss_inr=5_000.0),
+            strategy=StrategyConfig(),
+        ),
+        broker=_MockLiveBroker(),
+    )
+    try:
+        assert bot._risk.peak_realized_pnl_today == 8_000.0
+        assert bot._risk.kill_switch_floor_inr == 3_000.0
+        assert bot._risk.realized_pnl_today(bot.open_positions) == 7_500.0
+        assert bot._risk.total_daily_pnl(bot.open_positions) == 7_500.0
+        assert "Realized Peak: INR 8000.00 | Rolling Kill-Switch: INR 3000.00" in bot._format_status()
+    finally:
+        bot.close()

@@ -1582,7 +1582,7 @@ def test_manual_sl_removal_override_and_manual_exit_fill_pnl(tmp_path: Path) -> 
         assert any(t == "MANUAL OVERRIDE BANKNIFTY" for t, _ in notifier.messages)
         status_open = bot._format_status()
         assert "[MANUAL OVERRIDE]" in status_open
-        assert "Bot Daily PnL (Kill-Switch): INR 0.00" in status_open
+        assert "Bot Daily PnL: INR 0.00 (Realized Peak: INR 0.00 | Rolling Kill-Switch: INR -5000.00)" in status_open
         assert "Manual Override PnL (Separate, Excl. from Bot/Kill-Switch):" in status_open
 
         # Even if LTP bounces past +100% TP (110.0), manual override stays hands-off (no TP or SL placed)

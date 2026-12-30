@@ -73,7 +73,12 @@ class TradingBot:
         self._risk = RiskManager(config.risk)
         self._open_positions: List[Position] = self._storage.load_open_positions(config.mode.value)
         daily = self._storage.get_daily_summary(datetime.now(IST).date(), config.mode.value)
-        self._risk.restore_daily_state(daily["trades_opened"], daily["realized_pnl"])
+        self._risk.restore_daily_state(
+            daily["trades_opened"],
+            daily["closed_realized_pnl"],
+            peak_realized_pnl_today=daily["peak_realized_pnl"],
+        )
+        self._risk.sync_realized_peak(self._open_positions, datetime.now(IST).replace(tzinfo=None))
         self._paused: bool = False
         self._eod_summary_sent_date: Optional[date] = None
         self._morning_login_prompted_date: Optional[date] = None
@@ -170,7 +175,9 @@ class TradingBot:
             f"State: {state} | Mode: {self._cfg.mode.value} ({self._cfg.product.value})\n"
             f"Bot Trades Today: {daily['trades_opened']} opened / {daily['trades_closed']} closed\n"
             f"Bot Realized PnL: INR {daily['realized_pnl']:.2f} (Charges: INR {daily['total_charges']:.2f})\n"
-            f"Bot Daily PnL (Kill-Switch): INR {self._risk.total_daily_pnl(self._open_positions):.2f}"
+            f"Bot Daily PnL: INR {self._risk.total_daily_pnl(self._open_positions):.2f} "
+            f"(Realized Peak: INR {self._risk.peak_realized_pnl_today:.2f} | "
+            f"Rolling Kill-Switch: INR {self._risk.kill_switch_floor_inr:.2f})"
             f"{manual_block}\n"
             f"Open Positions:\n{pos_block}"
         )
@@ -228,7 +235,17 @@ class TradingBot:
         self._unwatch_position_token(pos.position_id)
         self._storage.upsert_position(pos, self._cfg.mode.value)
         if not pos.manual_override:
-            self._risk.record_exit(pos.realized_pnl, pos.exit_reason, now)
+            self._risk.record_exit(
+                pos.realized_pnl,
+                pos.exit_reason,
+                now,
+                open_positions=self._open_positions,
+            )
+            self._storage.upsert_daily_peak_pnl(
+                now.date(),
+                self._cfg.mode.value,
+                self._risk.peak_realized_pnl_today,
+            )
         exit_px = pos.exit_price or exit_price_hint
         override_tag = " [MANUAL OVERRIDE]" if pos.manual_override else ""
         self._log.info(
@@ -886,6 +903,12 @@ class TradingBot:
                                 pos.partial_profit_booked = True
                             else:
                                 pos.tp2_profit_booked = True
+                            self._risk.sync_realized_peak(self._open_positions, now)
+                            self._storage.upsert_daily_peak_pnl(
+                                now.date(),
+                                self._cfg.mode.value,
+                                self._risk.peak_realized_pnl_today,
+                            )
                             self._log.info(
                                 "%s PARTIAL [%s] SELL %d %s @ %.2f | RemQty=%d | PartialNet=INR %.2f",
                                 tp_label,
@@ -929,6 +952,12 @@ class TradingBot:
                                         self._storage.log_order(part_ord, self._cfg.mode.value)
                                         if part_ord.status == OrderStatus.COMPLETE and pos.is_open:
                                             pos.partial_profit_booked = True
+                                            self._risk.sync_realized_peak(self._open_positions, now)
+                                            self._storage.upsert_daily_peak_pnl(
+                                                now.date(),
+                                                self._cfg.mode.value,
+                                                self._risk.peak_realized_pnl_today,
+                                            )
                                 if (
                                     advice.get("should_partial_book")
                                     or advice.get("tighten_trailing_sl")

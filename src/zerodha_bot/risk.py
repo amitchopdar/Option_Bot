@@ -34,13 +34,14 @@ def split_freeze_slices(quantity: int, lot_size: int, freeze_qty: int) -> List[i
 
 
 class RiskManager:
-    """Enforces capital limits, max daily loss kill-switch, cooldowns, and lot sizing."""
+    """Enforces capital limits, rolling daily loss kill-switch, cooldowns, and lot sizing."""
 
     def __init__(self, config: RiskConfig) -> None:
         self._cfg = config
         self._current_day: date = date.today()
         self._trades_today: int = 0
         self._realized_pnl_today: float = 0.0
+        self._peak_realized_pnl_today: float = 0.0
         self._last_sl_time: Optional[datetime] = None
 
     def reset_if_new_day(self, now: datetime) -> None:
@@ -48,19 +49,63 @@ class RiskManager:
             self._current_day = now.date()
             self._trades_today = 0
             self._realized_pnl_today = 0.0
+            self._peak_realized_pnl_today = 0.0
             self._last_sl_time = None
 
-    def restore_daily_state(self, trades_today: int, realized_pnl_today: float) -> None:
+    def restore_daily_state(
+        self,
+        trades_today: int,
+        realized_pnl_today: float,
+        peak_realized_pnl_today: Optional[float] = None,
+    ) -> None:
         self._trades_today = trades_today
         self._realized_pnl_today = realized_pnl_today
+        base_peak = (
+            peak_realized_pnl_today
+            if peak_realized_pnl_today is not None
+            else realized_pnl_today
+        )
+        self._peak_realized_pnl_today = max(0.0, float(base_peak), realized_pnl_today)
+
+    @property
+    def peak_realized_pnl_today(self) -> float:
+        return self._peak_realized_pnl_today
+
+    @property
+    def kill_switch_floor_inr(self) -> float:
+        return self._peak_realized_pnl_today - abs(self._cfg.max_daily_loss_inr)
+
+    def realized_pnl_today(self, open_positions: Optional[List[Position]] = None) -> float:
+        partial_open = sum(
+            p.partial_realized_pnl
+            for p in (open_positions or [])
+            if p.is_open and not p.manual_override
+        )
+        return self._realized_pnl_today + partial_open
+
+    def sync_realized_peak(
+        self, open_positions: Optional[List[Position]], now: datetime
+    ) -> float:
+        self.reset_if_new_day(now)
+        cur_realized = self.realized_pnl_today(open_positions)
+        if cur_realized > self._peak_realized_pnl_today:
+            self._peak_realized_pnl_today = cur_realized
+        return self._peak_realized_pnl_today
 
     def record_entry(self, now: datetime) -> None:
         self.reset_if_new_day(now)
         self._trades_today += 1
 
-    def record_exit(self, realized_pnl: float, exit_reason: str, now: datetime) -> None:
+    def record_exit(
+        self,
+        realized_pnl: float,
+        exit_reason: str,
+        now: datetime,
+        open_positions: Optional[List[Position]] = None,
+    ) -> None:
         self.reset_if_new_day(now)
         self._realized_pnl_today += realized_pnl
+        self.sync_realized_peak(open_positions, now)
         if exit_reason in {"STOP_LOSS", "TRAILING_SL", "BREAKEVEN_SL", "BROKER_SL_HIT"} and realized_pnl < 0:
             self._last_sl_time = now
 
@@ -68,10 +113,10 @@ class RiskManager:
         unrealized = sum(
             p.unrealized_pnl for p in open_positions if p.is_open and not p.manual_override
         )
-        return self._realized_pnl_today + unrealized
+        return self.realized_pnl_today(open_positions) + unrealized
 
     def is_kill_switch_triggered(self, open_positions: List[Position]) -> bool:
-        return self.total_daily_pnl(open_positions) <= -abs(self._cfg.max_daily_loss_inr)
+        return self.total_daily_pnl(open_positions) <= self.kill_switch_floor_inr
 
     def evaluate_entry(
         self,
@@ -84,7 +129,10 @@ class RiskManager:
         self.reset_if_new_day(now)
 
         if self.is_kill_switch_triggered(open_positions):
-            return RiskDecision(False, "Daily max loss kill-switch triggered")
+            return RiskDecision(
+                False,
+                f"Daily rolling kill-switch triggered (PnL <= INR {self.kill_switch_floor_inr:.2f})",
+            )
 
         active = [p for p in open_positions if p.is_open]
         if len(active) >= self._cfg.max_open_positions:

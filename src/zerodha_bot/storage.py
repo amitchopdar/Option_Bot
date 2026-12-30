@@ -45,6 +45,13 @@ class BotStorage:
         with self._conn:
             self._conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS daily_risk_state (
+                    trade_date TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    peak_realized_pnl REAL NOT NULL DEFAULT 0.0,
+                    PRIMARY KEY (trade_date, mode)
+                );
+
                 CREATE TABLE IF NOT EXISTS candles_1m (
                     tradingsymbol TEXT NOT NULL,
                     exchange TEXT NOT NULL,
@@ -345,6 +352,20 @@ class BotStorage:
         )
         return [self._row_to_position(r) for r in cur.fetchall()]
 
+    def upsert_daily_peak_pnl(
+        self, target_date: date, mode: str, peak_realized_pnl: float
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO daily_risk_state (trade_date, mode, peak_realized_pnl)
+                VALUES (?, ?, ?)
+                ON CONFLICT(trade_date, mode) DO UPDATE SET
+                    peak_realized_pnl = MAX(daily_risk_state.peak_realized_pnl, excluded.peak_realized_pnl)
+                """,
+                (target_date.isoformat(), mode, max(0.0, float(peak_realized_pnl))),
+            )
+
     def get_daily_summary(self, target_date: date, mode: str) -> Dict[str, Any]:
         prefix = target_date.isoformat()
         opened_row = self._conn.execute(
@@ -385,13 +406,23 @@ class BotStorage:
             """,
             (mode,),
         ).fetchone()
+        peak_row = self._conn.execute(
+            "SELECT peak_realized_pnl FROM daily_risk_state WHERE trade_date = ? AND mode = ?",
+            (prefix, mode),
+        ).fetchone()
+        closed_realized = float(closed_row["pnl"])
+        total_realized = closed_realized + float(open_partial["partial_pnl"])
+        stored_peak = float(peak_row["peak_realized_pnl"]) if peak_row else 0.0
+        peak_realized = max(0.0, stored_peak, total_realized)
         return {
             "date": prefix,
             "mode": mode,
             "trades_opened": int(opened_row["cnt"]),
             "trades_closed": int(closed_row["cnt"]),
             "open_positions": int(open_partial["cnt"]),
-            "realized_pnl": round(float(closed_row["pnl"]) + float(open_partial["partial_pnl"]), 2),
+            "closed_realized_pnl": round(closed_realized, 2),
+            "realized_pnl": round(total_realized, 2),
+            "peak_realized_pnl": round(peak_realized, 2),
             "total_charges": round(float(closed_row["charges"]) + float(open_partial["open_charges"]), 2),
             "manual_trades_closed": int(manual_closed_row["cnt"]),
             "manual_open_positions": int(manual_open_row["cnt"]),
